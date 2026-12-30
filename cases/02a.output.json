@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "policy_version": 1,
+  "evidence_version": 1,
+  "status": "selected",
+  "reasons": {
+    "velpin-high": "eligible",
+    "velpin-low": "selected"
+  },
+  "selected": {
+    "id": "velpin-low",
+    "model": "velpin",
+    "effort": "low"
+  }
+}

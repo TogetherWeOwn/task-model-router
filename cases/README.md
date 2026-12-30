@@ -102,3 +102,15 @@ The previous turn in the same thread used Orlune low. Both pairs still qualify.
 | --- | --- | --- |
 | Start a new assignment | Select Velpin high | Rank both pairs anew. Orlune low loses on score. |
 | Continue the existing assignment | Keep Orlune low | A continuation keeps the previous pair even though Velpin high scores higher. |
+
+## Replay the casebook
+
+Run `cargo test --locked --test cases`. Each numbered pair has an input and
+an expected output for row `a` and row `b`. For example, compare
+[05a](05a.input.json) with [05b](05b.input.json) at the age limit.
+The contract checks whether each recorded choice is permitted and verifies
+every candidate reason. Ranking among eligible candidates belongs to #3.
+
+Version 1 has no thread history field. For 09b the caller supplies the
+previous pair as an explicit selection. This exercises the resulting pin.
+Choosing when to set that pin belongs to the caller.
