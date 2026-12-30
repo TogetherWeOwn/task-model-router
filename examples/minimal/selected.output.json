@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "policy_version": 1,
+  "evidence_version": 1,
+  "status": "selected",
+  "selected": {"id": "velpin-high", "model": "velpin", "effort": "high"},
+  "reasons": {
+    "velpin-high": "selected",
+    "orlune-low": "missing_evidence"
+  }
+}
