@@ -85,6 +85,12 @@ assignment can lack a cost for it. In that case, admission waits until
 the host reconciles the assignment. A confirmed no-start frees the hold.
 After a run stops, each applicable meter needs a sample from a later
 second, even if the host first reports the meter after the stop.
+This includes the reserved account and family. If the observed provider
+or model differs or is missing, the store also requires a later sample
+for every meter on the observed provider, across all accounts and pools.
+An unknown provider extends this requirement to all providers. The store
+derives these limits from recorded stops on every admission, including
+after a restart. An effort change alone keeps the original quota scope.
 Percentages do not predict the cost of the next assignment.
 
 ## Storage and verification

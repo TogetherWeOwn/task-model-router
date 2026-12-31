@@ -1039,6 +1039,13 @@ fn new_meter_applies_only_to_the_matching_family() {
     create(&store, "sibling", std::slice::from_ref(&sonnet));
     let matching = with_meter(opus, "slot.seven_day_opus", 2, 1);
     blocked(&store, "second", &matching, Block::Full);
+    let actual = Actual {
+        run_id: "run".into(),
+        provider: Some(Provider::Claude),
+        model: Some("sample-opus".into()),
+        effort: Some("low".into()),
+    };
+    store.reconcile("first", 1, Event::Started(actual)).unwrap();
     stop_first(&store, Outcome::Cancelled);
     blocked(&store, "third", &matching, Block::Stale);
     store
@@ -1125,4 +1132,64 @@ fn mismatch_stop_requires_fresh_actual_family_after_reopen() {
     std::thread::sleep(next.duration_since(SystemTime::now()).unwrap_or_default());
     sonnet.capacity.windows.last_mut().unwrap().observed_at = now();
     create(&store, "refreshed", &[sonnet]);
+}
+
+#[test]
+fn provider_mismatch_keeps_planned_and_possible_actual_pools_stale() {
+    let (dir, store) = fixture();
+    let planned = with_meter(offer(Pool::Codex), "meter", 1, 1);
+    create(&store, "first", std::slice::from_ref(&planned));
+    let stopped = Event::Stopped {
+        actual: Actual {
+            run_id: "run".into(),
+            provider: Some(Provider::Antigravity),
+            model: Some("sample".into()),
+            effort: None,
+        },
+        outcome: Outcome::Failure,
+        usage: None,
+    };
+    store.reconcile("first", 1, stopped.clone()).unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.reconcile("first", 1, stopped).unwrap();
+    blocked(&store, "planned", &planned, Block::Stale);
+    for (id, pool) in [
+        ("gemini", Pool::AntigravityGemini),
+        ("third-party", Pool::AntigravityThirdParty),
+    ] {
+        let mut next = with_meter(offer(pool), "meter", 1, 1);
+        next.capacity.source_id = "another".into();
+        blocked(&store, id, &next, Block::Stale);
+    }
+    create(
+        &store,
+        "unrelated",
+        &[with_meter(offer(Pool::Claude), "meter", 1, 1)],
+    );
+}
+
+#[test]
+fn missing_launch_settings_cannot_narrow_the_stop_to_the_reservation() {
+    for provider in [Some(Provider::Claude), None] {
+        let (dir, store) = fixture();
+        let base = offer(Pool::Claude);
+        create(&store, "first", &[family(&base, "opus")]);
+        let actual = Actual {
+            run_id: "run".into(),
+            provider,
+            model: None,
+            effort: None,
+        };
+        store.reconcile("first", 1, Event::Started(actual)).unwrap();
+        stop_first(&store, Outcome::Cancelled);
+        let store = Store::open(dir.path()).unwrap();
+        let sibling = with_meter(family(&base, "sonnet"), "other.seven_day_sonnet", 1, 1);
+        blocked(&store, "sibling", &sibling, Block::Stale);
+        let other = with_meter(offer(Pool::Codex), "meter", 1, 1);
+        if provider.is_none() {
+            blocked(&store, "other", &other, Block::Stale);
+        } else {
+            create(&store, "other", &[other]);
+        }
+    }
 }

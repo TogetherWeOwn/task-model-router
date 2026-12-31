@@ -271,7 +271,12 @@ struct AccountUsage<'a> {
     last_stop: BTreeMap<Option<&'a str>, u64>,
 }
 
-impl AccountUsage<'_> {
+impl<'a> AccountUsage<'a> {
+    fn stop(&mut self, family: Option<&'a str>, at: u64) {
+        let last = self.last_stop.entry(family).or_default();
+        *last = (*last).max(at);
+    }
+
     fn held_units(&self, window: &Window) -> Result<u64, Block> {
         if self
             .last_stop
@@ -369,7 +374,7 @@ impl Observations {
         }
     }
 
-    fn check(&self, c: &Capacity, now: u64, usage: Option<&AccountUsage>) -> Result<(), Block> {
+    fn check(&self, c: &Capacity, now: u64, usage: &AccountUsage) -> Result<(), Block> {
         c.check_time(now)?;
         if c.required_windows.is_empty()
             || c.required_windows
@@ -403,9 +408,9 @@ impl Observations {
             return Err(Block::Unavailable);
         }
         for w in &c.windows {
-            let held = match (w.usage, usage) {
-                (WindowUsage::Metered { .. }, Some(account)) => account.held_units(w)?,
-                _ => 0,
+            let held = match w.usage {
+                WindowUsage::Metered { .. } => usage.held_units(w)?,
+                WindowUsage::Percent { .. } => 0,
             };
             w.usage.check(held)?;
         }
@@ -427,6 +432,7 @@ impl Observations {
             .as_secs();
         attempt.decided_at = now;
         let mut usage = BTreeMap::new();
+        let mut uncertain_stops = BTreeMap::<Option<Provider>, u64>::new();
         for record in records.values() {
             let Some(previous) = record.attempts.last() else {
                 continue;
@@ -440,15 +446,21 @@ impl Observations {
                 .or_insert_with(AccountUsage::default);
             match &decision.observation {
                 Some(Event::ConfirmedNoStart) => {}
-                Some(Event::Stopped { .. }) => {
+                Some(Event::Stopped { actual, .. }) => {
                     let at = previous
                         .resolved_at
                         .ok_or(reservations::Error::Corrupt)?
                         .duration_since(UNIX_EPOCH)
                         .map_err(|_| reservations::Error::Corrupt)?
                         .as_secs();
-                    let last = account.last_stop.entry(capacity.family()).or_default();
-                    *last = (*last).max(at);
+                    account.stop(capacity.family(), at);
+                    let target = &decision.offer.target;
+                    if actual.provider != Some(target.provider)
+                        || actual.model.as_ref() != Some(&target.model)
+                    {
+                        let last = uncertain_stops.entry(actual.provider).or_default();
+                        *last = (*last).max(at);
+                    }
                 }
                 None | Some(Event::Started(_)) => {
                     if !decision.mismatches.is_empty() {
@@ -469,7 +481,6 @@ impl Observations {
                 .iter()
                 .find(|r| r.bucket_id == pool)
                 .map_or(0, |r| r.reserved_capacity);
-            let account = usage.get(&pool);
             if request
                 .pin
                 .as_ref()
@@ -478,12 +489,18 @@ impl Observations {
                 attempt.skipped.push(Block::Pin);
                 continue;
             }
+            let account = usage.entry(pool.clone()).or_default();
+            for (provider, &at) in &uncertain_stops {
+                if provider.is_none_or(|p| p == offer.target.provider) {
+                    account.stop(None, at);
+                }
+            }
             if let Err(block) = self.check(c, seconds, account) {
                 attempt.skipped.push(block);
                 continue;
             }
             let ceiling = c.ceiling;
-            if live.max(account.map_or(0, |a| a.active.len() as u64)) >= ceiling {
+            if live.max(account.active.len() as u64) >= ceiling {
                 attempt.skipped.push(Block::Full);
             } else {
                 attempt.decision = Some(Decision {
