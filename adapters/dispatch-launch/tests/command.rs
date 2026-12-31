@@ -2,7 +2,7 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -128,17 +128,18 @@ printf '%s\n' '{"threadId":"mcp:thread","runId":"run:one"}'
             .env("HARNESS_SWITCH_CONFIG", home.join("config"))
             .env("HARNESS_SWITCH_DATA_DIR", home.join("data"))
             .env("HARNESS_SWITCH_STATE_DIR", home.join("state"))
-            .stdin(Stdio::piped())
+            .stdin(if args.first() == Some(&"dispatch") {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(b"private-input")
-            .unwrap();
+        if let Some(mut input) = child.stdin.take() {
+            input.write_all(b"private-input").unwrap();
+        }
         child
     };
     let call = |args: &[&str], ok: bool| {
@@ -183,9 +184,19 @@ printf '%s\n' '{"threadId":"mcp:thread","runId":"run:one"}'
         lock.lock().unwrap();
         let mut pending = start(&dispatch);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let channel = format!("/proc/{}/wchan", pending.id());
-        while !fs::read_to_string(&channel).unwrap().contains("lock") {
-            assert!(pending.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline);
+        // The parent holds the precise barrier file until the child has
+        // opened it. An unrelated wait in the loader or in SQLite does
+        // not establish that the launcher reached this boundary.
+        let barrier = lock.metadata().unwrap();
+        let descriptors = format!("/proc/{}/fd", pending.id());
+        while !fs::read_dir(&descriptors).unwrap().flatten().any(|entry| {
+            fs::metadata(entry.path())
+                .is_ok_and(|m| m.dev() == barrier.dev() && m.ino() == barrier.ino())
+        }) {
+            assert!(
+                pending.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline,
+                "dispatch did not reach {kind} barrier"
+            );
             std::thread::yield_now();
         }
         let delayed = kind.starts_with("late-");
@@ -200,7 +211,8 @@ printf '%s\n' '{"threadId":"mcp:thread","runId":"run:one"}'
                     .is_some_and(|ext| ext == "started")
             }) {
                 assert!(
-                    pending.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline
+                    pending.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline,
+                    "dispatch did not publish its claim for {kind}"
                 );
                 std::thread::yield_now();
             }
@@ -234,7 +246,7 @@ printf '%s\n' '{"threadId":"mcp:thread","runId":"run:one"}'
             lock.unlock().unwrap();
         }
         let out = pending.wait_with_output().unwrap();
-        assert!(!out.status.success());
+        assert!(!out.status.success(), "unexpected success for {kind}");
         assert!(!home.join("args").exists());
         assert_eq!(
             call(&["inspect", "review-42"], true)["attempts"][0]["decision"]["observation"],
