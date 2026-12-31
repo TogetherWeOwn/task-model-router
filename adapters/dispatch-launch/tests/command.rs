@@ -90,6 +90,8 @@ printf '%s\n' '{"threadId":"mcp:thread","runId":"run:one"}'
     let db = Connection::open(home.join(".t3/userdata/statev2.sqlite")).unwrap();
     db.execute_batch("CREATE TABLE projection_projects(project_id,default_model_selection_json,deleted_at,archived_at);
         INSERT INTO projection_projects VALUES('mcp:project',NULL,NULL,NULL);
+        CREATE TABLE orchestration_v2_projection_threads(thread_id,project_id,created_at,payload_json);
+        CREATE TABLE orchestration_v2_projection_messages(message_id,thread_id,run_id,role,payload_json);
         CREATE TABLE orchestration_v2_projection_runs(run_id,thread_id,ordinal,status,payload_json,provider_instance_id);
         CREATE TABLE orchestration_v2_projection_run_attempts(run_id,attempt_id,thread_id,status,provider_instance_id);
         CREATE TABLE orchestration_v2_projection_provider_turns(run_attempt_id,thread_id,status,started_at,completed_at,payload_json);").unwrap();
@@ -158,12 +160,32 @@ printf '%s\n' '{"threadId":"mcp:thread","runId":"run:one"}'
     let resolve = ["reconcile-t3", "review-42", "1"];
     call(&resolve, false);
     db.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('run:one','mcp:thread',1,'completed',?,'codex-auto')",
-        [json!({"modelSelection":{"instanceId":"codex-auto","model":"kite","options":[{"id":"reasoningEffort","value":"xhigh"}]}}).to_string()]).unwrap();
+        [json!({"userMessageId":"user-1","modelSelection":{"instanceId":"codex-auto","model":"kite","options":[{"id":"reasoningEffort","value":"xhigh"}]}}).to_string()]).unwrap();
     db.execute_batch("INSERT INTO orchestration_v2_projection_run_attempts VALUES ('run:one','a','mcp:thread','completed','codex-auto')").unwrap();
     call(&resolve, false);
     db.execute("INSERT INTO orchestration_v2_projection_provider_turns VALUES ('a','mcp:thread','completed',1,2,?)",
         [json!({"model":"kite","turnTokenUsage":{"models":["kite"],"usageStatus":"complete","usageScope":"main_agent","inputTokens":20,"outputTokens":6}}).to_string()]).unwrap();
+    // A matching run ID alone does not establish which work was executed.
+    call(&resolve, false);
+    let branch = args
+        .lines()
+        .find(|line| line.starts_with("router/route-"))
+        .unwrap();
+    db.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('mcp:thread','mcp:project',datetime('now'),?)",
+        [json!({"branch":branch}).to_string()]).unwrap();
+    db.execute("INSERT INTO orchestration_v2_projection_messages VALUES ('user-1','mcp:thread','run:one','user',?)",
+        [json!({"text":"unrelated work"}).to_string()]).unwrap();
+    call(&resolve, false);
+    db.execute(
+        "UPDATE orchestration_v2_projection_messages SET payload_json=?",
+        [json!({"text":"private-input"}).to_string()],
+    )
+    .unwrap();
+    call(&["inspect-github", "review-42", "1"], false);
     let observed = call(&resolve, true);
+    let receipt = root.join(format!("{}.json", branch.strip_prefix("router/").unwrap()));
+    fs::rename(&receipt, receipt.with_extension("lost")).unwrap();
+    assert_eq!(call(&resolve, true), observed);
     assert_eq!(observed["proof"]["verdict"], "model_confirmed");
     assert!(observed["proof"]["observed_effort"].is_null());
     assert_eq!(call(&resolve, true), observed);

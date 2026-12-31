@@ -30,7 +30,7 @@ struct ProjectOptions {
     fallback_model_selection: Option<Value>,
 }
 
-fn read<T: DeserializeOwned>(path: PathBuf) -> Result<T> {
+pub(super) fn read<T: DeserializeOwned>(path: PathBuf) -> Result<T> {
     serde_json::from_reader(File::open(path).map_err(|_| "missing operator input")?)
         .map_err(|_| "invalid operator input")
 }
@@ -174,9 +174,10 @@ impl Host {
 
     pub fn reconcile_t3(&self, id: &str, n: u8) -> Result<Value> {
         let _guard = self.guard()?;
-        let receipt: Receipt = read(self.root.join(format!("{}.json", key(id, n))))?;
-        let Receipt::T3 { thread_id, run_id } = &receipt else {
-            return Err("not a T3 receipt");
+        let label = key(id, n);
+        let claim: Claim = read(self.root.join(format!("{label}.started")))?;
+        let Destination::T3 { project } = claim.destination else {
+            return Err("not a T3 claim");
         };
         let row = self
             .store
@@ -196,12 +197,64 @@ impl Host {
             .target;
         let path = self.t3_dir().join("statev2.sqlite");
         let db = sqlite(path.clone())?;
-        let first:String=db.query_row("SELECT CASE WHEN count(*)=1 THEN min(run_id) END FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND ordinal=1",[thread_id],|row|row.get(0)).map_err(|_|"first T3 run unavailable")?;
-        if run_id.as_ref().is_some_and(|id| id != &first) {
-            self.pause_locked("run identity mismatch")?;
-            return Err("mismatched T3 run");
+        // A crash after thread creation may leave only the durable claim. Join
+        // the first run to its original message before crediting any usage.
+        let branch = format!("router/{label}");
+        let mut query = db
+            .prepare(
+                "SELECT t.thread_id, r.run_id, json_extract(m.payload_json,'$.text')
+            FROM orchestration_v2_projection_threads AS t
+            JOIN orchestration_v2_projection_runs AS r ON t.thread_id=r.thread_id AND r.ordinal=1
+            JOIN orchestration_v2_projection_messages AS m ON m.thread_id=t.thread_id
+                AND m.run_id=r.run_id AND m.role='user'
+                AND m.message_id=json_extract(r.payload_json,'$.userMessageId')
+            WHERE t.project_id=?1 AND json_extract(t.payload_json,'$.branch')=?2
+                AND unixepoch(t.created_at)>=?3 LIMIT 2",
+            )
+            .map_err(|_| "missing T3 launch projection")?;
+        let started = row
+            .attempts
+            .iter()
+            .find(|a| a.number == n)
+            .ok_or("missing attempt")?
+            .decided_at
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "invalid decision time")?
+            .as_secs();
+        let started = i64::try_from(started).map_err(|_| "invalid decision time")?;
+        let mut matches = query
+            .query(rusqlite::params![project, branch, started])
+            .map_err(|_| "invalid projection")?;
+        let found = matches
+            .next()
+            .map_err(|_| "invalid thread")?
+            .ok_or("first T3 run unavailable")?;
+        let thread_id: String = found.get(0).map_err(|_| "missing thread")?;
+        let first: String = found.get(1).map_err(|_| "missing run")?;
+        let message: String = found.get(2).map_err(|_| "missing message")?;
+        if matches.next().map_err(|_| "invalid thread")?.is_some()
+            || brief_digest(&message) != claim.brief_sha256
+        {
+            self.pause_locked("ambiguous T3 assignment")?;
+            return Err("ambiguous T3 assignment");
         }
-        let proof = launch_proof::t3(&path, thread_id, &first)?;
+        let receipt_path = self.root.join(format!("{label}.json"));
+        if receipt_path
+            .try_exists()
+            .map_err(|_| "unreadable receipt")?
+        {
+            let receipt: Receipt = read(receipt_path)?;
+            if !matches!(receipt,Receipt::T3 { thread_id: ref id,ref run_id } if id==&thread_id && run_id.as_ref().is_none_or(|r| r==&first))
+            {
+                self.pause_locked("run identity mismatch")?;
+                return Err("mismatched T3 run");
+            }
+        }
+        let proof = launch_proof::t3(&path, &thread_id, &first)?;
+        let receipt = Receipt::T3 {
+            thread_id,
+            run_id: Some(first),
+        };
         if proof.compare(instance(target.provider).0, &target.model, &target.effort)
             == Verdict::Mismatch
         {
@@ -212,6 +265,50 @@ impl Host {
         self.store
             .reconcile(id, n, event)
             .map_err(|_| "conflicting evidence")?;
+        Ok(json!({"receipt":receipt,"proof":proof,"record":self.inspect(id)?}))
+    }
+
+    pub fn inspect_github(&self, id: &str, n: u8) -> Result<Value> {
+        use github_receipt::{ExpectedChange, InspectionRequest, Reader};
+        let _guard = self.guard()?;
+        let label = key(id, n);
+        let claim: Claim = read(self.root.join(format!("{label}.started")))?;
+        let Destination::Github {
+            repo,
+            revision,
+            checks,
+            public_approved: true,
+        } = claim.destination
+        else {
+            return Err("not an approved GitHub claim");
+        };
+        let row = self
+            .store
+            .inspect(id)
+            .map_err(|_| "cannot inspect store")?
+            .ok_or("unknown assignment")?;
+        let path = self.root.join(format!("{label}.json"));
+        if path.try_exists().map_err(|_| "unreadable receipt")? {
+            let receipt: Receipt = read(path)?;
+            if !matches!(receipt, Receipt::Github{order_id} if order_id==label) {
+                return Err("GitHub receipt mismatch");
+            }
+        }
+        let request = InspectionRequest {
+            receipt: github_receipt::Receipt::Github { order_id: label },
+            attempt: n,
+            change: ExpectedChange {
+                repo,
+                revision,
+                checks,
+                brief_sha256: claim.brief_sha256,
+            },
+            completion: None,
+        };
+        let root = self.home.join("ops/gh-codex-gateway/state");
+        let proof = Reader::new(&root, &root.join("attempts.db"))
+            .inspect(&row, &request)
+            .map_err(|_| "GitHub order unconfirmed or conflicting")?;
         Ok(json!({"proof":proof,"record":self.inspect(id)?}))
     }
 }

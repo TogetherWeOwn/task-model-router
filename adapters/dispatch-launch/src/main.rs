@@ -39,12 +39,15 @@ fn run() -> Result<(), &'static str> {
             serde_json::json!({"status":"paused"})
         }
         [mode, id] if mode == "inspect" => host.inspect(id)?,
+        [mode, id, attempt] if mode == "inspect-github" => {
+            host.inspect_github(id, attempt.parse().map_err(|_| "invalid attempt")?)?
+        }
         [mode, id, attempt] if mode == "reconcile-t3" => {
             host.reconcile_t3(id, attempt.parse().map_err(|_| "invalid attempt")?)?
         }
         _ => {
             return Err(
-                "usage: task-model-router preview ASSIGNMENT | dispatch ASSIGNMENT < brief | inspect ID | reconcile-t3 ID ATTEMPT | pause",
+                "usage: task-model-router preview ASSIGNMENT | dispatch ASSIGNMENT < brief | inspect ID | reconcile-t3 ID ATTEMPT | inspect-github ID ATTEMPT | pause",
             );
         }
     };

@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 type Result<T> = std::result::Result<T, &'static str>;
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "consumer", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Destination {
     T3 {
@@ -60,6 +60,17 @@ fn code(s: &str) -> bool {
         && s.as_bytes()[0].is_ascii_alphanumeric()
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Claim {
+    destination: Destination,
+    brief_sha256: String,
+}
+
+fn brief_digest(brief: &str) -> String {
+    format!("{:x}", Sha256::digest(brief.trim().as_bytes()))
 }
 
 fn instance(p: Provider) -> (&'static str, &'static str) {
@@ -188,7 +199,9 @@ fn parse_reply(
                 .ok_or("missing T3 identity")?;
             let run = match &data["runId"] {
                 Value::Null => None,
-                Value::String(s) if code(s) => Some(s.clone()),
+                Value::String(s) if s.len() <= 255 && code(&s.replace("%3A", ":")) => {
+                    Some(s.clone())
+                }
                 _ => return Err("invalid T3 run"),
             };
             Ok(Receipt::T3 {
@@ -390,8 +403,19 @@ impl Host {
         }
         let _lock = self.guard()?;
         self.check(destination)?;
+        let label = key(&request.id, n);
+        let marker_path = self.root.join(format!("{label}.started"));
+        let digest = brief_digest(std::str::from_utf8(brief).map_err(|_| "invalid brief")?);
         let created = match admit()? {
-            Admission::Existing(a) => return Ok(ResultOfLaunch::Existing(a)),
+            Admission::Existing(a) => {
+                if marker_path.try_exists().map_err(|_| "unreadable claim")? {
+                    let claim: Claim = operation::read(marker_path)?;
+                    if &claim.destination != destination || claim.brief_sha256 != digest {
+                        return Err("assignment was claimed for a different destination or brief");
+                    }
+                }
+                return Ok(ResultOfLaunch::Existing(a));
+            }
             Admission::Deferred(a) => return Ok(ResultOfLaunch::Deferred(a)),
             Admission::Created(a) => a,
         };
@@ -407,7 +431,6 @@ impl Host {
             return Err("conflicting reservation");
         }
         let decision = created.decision.as_ref().ok_or("missing selection")?;
-        let label = key(&request.id, n);
         let path = self.root.join(format!("{label}.json"));
         if decision.observation.is_some() || path.try_exists().unwrap_or(true) {
             return Err("launch already observed");
@@ -416,8 +439,15 @@ impl Host {
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(self.root.join(format!("{label}.started")))
+            .open(marker_path)
             .map_err(|_| "launch already claimed or storage unavailable")?;
+        serde_json::to_writer(
+            &marker,
+            &serde_json::json!({
+                "destination": destination, "brief_sha256": digest
+            }),
+        )
+        .map_err(|_| "launch claim not written")?;
         marker
             .sync_all()
             .and_then(|_| File::open(&self.root)?.sync_all())

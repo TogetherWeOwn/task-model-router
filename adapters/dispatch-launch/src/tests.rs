@@ -78,6 +78,10 @@ fn staging(script: &str) -> (tempfile::TempDir, Host, Request, Destination, Offe
 fn the_only_launch_survives_lost_replies_and_disabled_routing() {
     for (script, accepted) in [
         ("echo '{\"threadId\":\"mcp:launch:example\"}'", true),
+        (
+            r#"echo '{"threadId":"mcp:launch:example","runId":"run:thread:mcp%3Alaunch%3Aexample:ordinal:1"}'"#,
+            true,
+        ),
         ("echo '{' ", false),
         ("exit 1", false),
     ] {
@@ -97,6 +101,20 @@ fn the_only_launch_survives_lost_replies_and_disabled_routing() {
         );
         let after = Host::open(tmp.path().to_owned()).unwrap();
         assert!(matches!(run(&after), Ok(ResultOfLaunch::Existing(_))));
+        assert!(
+            after
+                .dispatch(&r, 1, &d, b"different brief", || after
+                    .store
+                    .admit(&r, 1, std::slice::from_ref(&offer))
+                    .map_err(|_| "admission"))
+                .is_err()
+        );
+        assert!(
+            !String::from_utf8_lossy(
+                &fs::read(host.root.join(format!("{}.started", key(&r.id, 1)))).unwrap()
+            )
+            .contains("private input")
+        );
         let prior = after
             .store
             .inspect("job")

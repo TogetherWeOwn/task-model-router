@@ -103,6 +103,7 @@ dependencies = [
 name = "dispatch-launch"
 version = "0.1.0"
 dependencies = [
+ "github-receipt",
  "launch-proof",
  "route-plan",
  "router-dispatch-state",
@@ -178,6 +179,18 @@ dependencies = [
  "cfg-if",
  "libc",
  "r-efi",
+]
+
+[[package]]
+name = "github-receipt"
+version = "0.1.0"
+dependencies = [
+ "launch-proof",
+ "router-dispatch-state",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
