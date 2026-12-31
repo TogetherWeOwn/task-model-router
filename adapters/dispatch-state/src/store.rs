@@ -255,10 +255,10 @@ impl Store {
         journal.pending = None;
         locked.save()?;
         if created {
-            if attempt
-                .decision
-                .as_ref()
-                .is_some_and(|d| d.expires_at <= SystemTime::now())
+            let decision = attempt.decision.as_ref().ok_or(Error::Corrupt)?;
+            let now = SystemTime::now();
+            if now >= decision.expires_at
+                || decision.offer.capacity.check_time(seconds(now)?).is_err()
             {
                 return Ok(Admission::Existing(attempt));
             }

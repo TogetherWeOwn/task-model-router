@@ -86,22 +86,81 @@ impl Pool {
     }
 }
 
+const CLAUDE_FAMILIES: [&str; 4] = ["opus", "sonnet", "haiku", "fable"];
+
+fn window_family(name: &str) -> Option<&str> {
+    let family = name.rsplit('.').next()?.strip_prefix("seven_day_")?;
+    CLAUDE_FAMILIES.contains(&family).then_some(family)
+}
+
 impl Capacity {
+    fn rotation_family(&self) -> Option<&str> {
+        (self.pool == Pool::Claude)
+            .then_some(self.source_id.as_str())?
+            .strip_prefix("rotation.claude.")
+    }
+
+    fn family(&self) -> Option<&str> {
+        if self.pool != Pool::Claude {
+            return None;
+        }
+        self.rotation_family()
+            .or_else(|| {
+                self.required_windows
+                    .iter()
+                    .find_map(|name| window_family(name))
+            })
+            .or_else(|| self.windows.iter().find_map(|w| window_family(&w.name)))
+    }
+
+    fn applies(&self, name: &str) -> bool {
+        self.family()
+            .is_none_or(|f| window_family(name).is_none_or(|w| w == f))
+    }
+
     pub(crate) fn valid(&self) -> bool {
         let mut names = BTreeSet::new();
         valid_id(&self.source_id)
+            && self
+                .rotation_family()
+                .is_none_or(|f| CLAUDE_FAMILIES.contains(&f))
             && codes(&self.required_windows)
+            && self.required_windows.iter().all(|name| self.applies(name))
             && self.windows.len() <= 16
             && self.windows.iter().all(|w| {
                 token(&w.name, 64)
                     && names.insert(&w.name)
+                    && self.applies(&w.name)
                     && w.usage.valid()
                     && w.observed_at < w.reset_at
             })
     }
 
+    pub(crate) fn check_time(&self, now: u64) -> Result<(), Block> {
+        let fresh = |at| {
+            let age = now.checked_sub(at).ok_or(Block::Future)?;
+            if age > self.max_age_seconds {
+                return Err(Block::Stale);
+            }
+            Ok(())
+        };
+        fresh(self.observed_at)?;
+        for w in &self.windows {
+            fresh(w.observed_at)?;
+            if w.reset_at <= now {
+                return Err(Block::Reset);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn key(&self) -> String {
-        format!("{}.{}", self.pool.key(), self.source_id)
+        let source = if self.rotation_family().is_some() {
+            "rotation.claude"
+        } else {
+            &self.source_id
+        };
+        format!("{}.{}", self.pool.key(), source)
     }
 }
 
@@ -116,16 +175,25 @@ impl WindowUsage {
         }
     }
 
-    fn slots(self) -> u64 {
+    fn check(self, held: u64) -> Result<(), Block> {
         match self {
-            Self::Percent { used_bps: 10_000 } => 0,
-            Self::Percent { .. } => u64::MAX,
+            Self::Percent { used_bps: 10_000 } => Err(Block::Exhausted),
+            Self::Percent { .. } => Ok(()),
             Self::Metered {
                 limit,
                 used,
                 reserved,
                 units_per_assignment,
-            } => limit.saturating_sub(used).saturating_sub(reserved) / units_per_assignment,
+            } => {
+                let free = limit.saturating_sub(used).saturating_sub(reserved);
+                if free < units_per_assignment {
+                    Err(Block::Exhausted)
+                } else if free - units_per_assignment < held {
+                    Err(Block::Full)
+                } else {
+                    Ok(())
+                }
+            }
         }
     }
 
@@ -184,7 +252,9 @@ pub(crate) fn validate(request: &Request, offers: &[Offer]) -> Result<(), Error>
             || !token(&offer.evidence_version, 64)
             || offer.reasons.is_empty()
             || !codes(&offer.reasons)
-            || pools.insert(c.key(), c).is_some_and(|prior| prior != c)
+            || pools
+                .insert((c.key(), c.family()), c)
+                .is_some_and(|prior| prior != c)
         {
             return Err(Error::InvalidInput);
         }
@@ -192,47 +262,70 @@ pub(crate) fn validate(request: &Request, offers: &[Offer]) -> Result<(), Error>
     Ok(())
 }
 
+#[derive(Default)]
+struct PendingUsage<'a> {
+    jobs: u64,
+    units: BTreeMap<&'a str, u64>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Account {
+    observed_at: u64,
+    ceiling: u64,
+    max_age_seconds: u64,
+    unavailable: BTreeSet<String>,
+    required: BTreeSet<String>,
+    windows: BTreeMap<String, Window>,
+    stopped: BTreeMap<String, u64>,
+}
+
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Observations {
-    latest: BTreeMap<String, Capacity>,
-    refresh_after: BTreeMap<String, u64>,
+    latest: BTreeMap<String, Account>,
 }
 
 impl Observations {
     pub(crate) fn stopped(&mut self, capacity: &Capacity, at: u64) {
-        self.refresh_after
-            .entry(capacity.key())
-            .and_modify(|previous| *previous = (*previous).max(at))
-            .or_insert(at);
+        let account = self.latest.entry(capacity.key()).or_default();
+        for window in &capacity.windows {
+            let time = account.stopped.entry(window.name.clone()).or_default();
+            *time = (*time).max(at);
+        }
     }
 
     pub(crate) fn observe(&mut self, c: &Capacity, now: u64) {
         if c.observed_at > now {
             return;
         }
-        let prior = self.latest.entry(c.key()).or_insert_with(|| Capacity {
-            windows: vec![],
-            ..c.clone()
+        let prior = self.latest.entry(c.key()).or_insert_with(|| Account {
+            ceiling: c.ceiling,
+            max_age_seconds: c.max_age_seconds,
+            ..Account::default()
         });
         if c.observed_at > prior.observed_at {
             prior.observed_at = c.observed_at;
             prior.ceiling = c.ceiling;
-            prior.available = c.available;
             prior.max_age_seconds = c.max_age_seconds;
-        } else if c.observed_at == prior.observed_at {
-            prior.ceiling = prior.ceiling.min(c.ceiling);
-            prior.available &= c.available;
-            prior.max_age_seconds = prior.max_age_seconds.min(c.max_age_seconds);
+            prior.unavailable.clear();
         }
-        for name in &c.required_windows {
-            if !prior.required_windows.contains(name) {
-                prior.required_windows.push(name.clone());
+        let current = c.observed_at == prior.observed_at;
+        if current {
+            prior.ceiling = prior.ceiling.min(c.ceiling);
+            prior.max_age_seconds = prior.max_age_seconds.min(c.max_age_seconds);
+            if !c.available {
+                prior
+                    .unavailable
+                    .insert(c.family().unwrap_or_default().into());
             }
+            prior.required.extend(c.required_windows.iter().cloned());
         }
         for w in c.windows.iter().filter(|w| w.observed_at <= now) {
-            let Some(old) = prior.windows.iter_mut().find(|old| old.name == w.name) else {
-                prior.windows.push(w.clone());
+            let Some(old) = prior.windows.get_mut(&w.name) else {
+                if current {
+                    prior.windows.insert(w.name.clone(), w.clone());
+                }
                 continue;
             };
             if w.observed_at < old.observed_at {
@@ -240,23 +333,19 @@ impl Observations {
             }
             if w.observed_at >= old.reset_at {
                 *old = w.clone();
-            } else {
-                old.usage.merge(w.usage, w.observed_at > old.observed_at);
-                old.observed_at = w.observed_at;
-                old.reset_at = old.reset_at.max(w.reset_at);
+            } else if old.reset_at > now {
+                let newer = w.observed_at > old.observed_at;
+                old.usage.merge(w.usage, newer);
+                if newer {
+                    old.observed_at = w.observed_at;
+                    old.reset_at = old.reset_at.max(w.reset_at);
+                }
             }
         }
     }
 
-    fn check(&self, c: &Capacity, now: u64) -> Result<u64, Block> {
-        let fresh = |at| {
-            let age = now.checked_sub(at).ok_or(Block::Future)?;
-            if age > c.max_age_seconds {
-                return Err(Block::Stale);
-            }
-            Ok(())
-        };
-        fresh(c.observed_at)?;
+    fn check(&self, c: &Capacity, now: u64, pending: Option<&PendingUsage>) -> Result<(), Block> {
+        c.check_time(now)?;
         if c.required_windows.is_empty()
             || c.required_windows
                 .iter()
@@ -264,45 +353,48 @@ impl Observations {
         {
             return Err(Block::MissingWindow);
         }
-        let stopped = self.refresh_after.get(&c.key());
+        let prior = self.latest.get(&c.key()).ok_or(Block::Future)?;
         for w in &c.windows {
-            fresh(w.observed_at)?;
             if matches!(w.usage, WindowUsage::Metered { .. })
-                && stopped.is_some_and(|at| w.observed_at <= *at)
+                && prior
+                    .stopped
+                    .get(&w.name)
+                    .is_some_and(|at| w.observed_at <= *at)
             {
                 return Err(Block::Stale);
             }
-            if w.reset_at <= now {
-                return Err(Block::Reset);
-            }
         }
-        let prior = self.latest.get(&c.key()).ok_or(Block::Future)?;
         if prior.observed_at != c.observed_at
             || prior.ceiling != c.ceiling
-            || prior.available != c.available
             || prior.max_age_seconds != c.max_age_seconds
+            || (c.available
+                && (prior.unavailable.contains("")
+                    || prior.unavailable.contains(c.family().unwrap_or_default())))
             || prior
-                .required_windows
+                .required
                 .iter()
-                .any(|name| !c.required_windows.contains(name))
-            || prior.windows.len() != c.windows.len()
-            || prior.windows.iter().any(|w| !c.windows.contains(w))
+                .any(|name| c.applies(name) && !c.required_windows.contains(name))
+            || prior
+                .windows
+                .values()
+                .any(|w| c.applies(&w.name) && !c.windows.contains(w))
+            || c.windows
+                .iter()
+                .any(|w| !prior.windows.contains_key(&w.name))
         {
             return Err(Block::Rollback);
         }
         if !c.available {
             return Err(Block::Unavailable);
         }
-        let slots = c
-            .windows
-            .iter()
-            .map(|w| w.usage.slots())
-            .min()
-            .ok_or(Block::MissingWindow)?;
-        if slots == 0 {
-            return Err(Block::Exhausted);
+        for w in &c.windows {
+            let held = pending
+                .and_then(|p| p.units.get(w.name.as_str()))
+                .copied()
+                .unwrap_or_default();
+            w.usage.check(held)?;
         }
-        Ok(slots.min(c.ceiling))
+        Ok(())
     }
 
     pub(crate) fn choose(
@@ -326,9 +418,21 @@ impl Observations {
                     attempt.skipped.push(Block::ReconcileMismatch);
                     return Ok(None);
                 }
-                *unresolved
-                    .entry(decision.offer.capacity.key())
-                    .or_insert(0_u64) += 1;
+                let capacity = &decision.offer.capacity;
+                let pending = unresolved
+                    .entry(capacity.key())
+                    .or_insert_with(PendingUsage::default);
+                pending.jobs += 1;
+                for w in &capacity.windows {
+                    if let WindowUsage::Metered {
+                        units_per_assignment,
+                        ..
+                    } = w.usage
+                    {
+                        let held = pending.units.entry(&w.name).or_default();
+                        *held = held.saturating_add(units_per_assignment);
+                    }
+                }
             }
         }
         if offers.is_empty() {
@@ -341,7 +445,7 @@ impl Observations {
                 .iter()
                 .find(|r| r.bucket_id == pool)
                 .map_or(0, |r| r.reserved_capacity);
-            let outstanding = unresolved.get(&pool).copied().unwrap_or_default();
+            let pending = unresolved.get(&pool);
             if request
                 .pin
                 .as_ref()
@@ -350,14 +454,12 @@ impl Observations {
                 attempt.skipped.push(Block::Pin);
                 continue;
             }
-            let ceiling = match self.check(c, seconds) {
-                Ok(ceiling) => ceiling,
-                Err(block) => {
-                    attempt.skipped.push(block);
-                    continue;
-                }
-            };
-            if live.max(outstanding) >= ceiling {
+            if let Err(block) = self.check(c, seconds, pending) {
+                attempt.skipped.push(block);
+                continue;
+            }
+            let ceiling = c.ceiling;
+            if live.max(pending.map_or(0, |p| p.jobs)) >= ceiling {
                 attempt.skipped.push(Block::Full);
             } else {
                 attempt.decision = Some(Decision {

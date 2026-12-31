@@ -882,7 +882,29 @@ fn ledger_delay_rechecks_reset_before_authorizing_launch() {
         drop(lock);
         handle.join().unwrap()
     });
-    let Admission::Deferred(attempt) = admission else { panic!("{admission:?}") };
+    let Admission::Deferred(attempt) = admission else {
+        panic!("{admission:?}")
+    };
     assert_eq!(attempt.skipped, [Block::Reset]);
     assert!(store.unresolved().unwrap().is_empty());
+}
+
+#[test]
+fn metered_family_windows_charge_only_applicable_holds() {
+    let (_dir, store) = fixture();
+    let mut base = offer(Pool::Claude);
+    base.capacity.ceiling = 3;
+    let mut a = family(&base, "opus");
+    let mut b = family(&base, "sonnet");
+    for o in [&mut a, &mut b] {
+        o.capacity.windows[2].usage = WindowUsage::Metered {
+            limit: 1,
+            used: 0,
+            reserved: 0,
+            units_per_assignment: 1,
+        };
+    }
+    create(&store, "one", std::slice::from_ref(&a));
+    blocked(&store, "same", &a, Block::Full);
+    create(&store, "two", &[b]);
 }
