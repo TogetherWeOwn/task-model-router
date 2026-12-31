@@ -1,6 +1,9 @@
 # task-model-router
 Choose a model and reasoning effort for each assignment using task requirements, evaluation evidence and available capacity.
 
+See the [routing guide](docs/routing.md) for the release criteria and the
+[progress record](docs/progress.tsv) for verified milestones and remaining work.
+
 ## Build and test
 
 Use Rust 1.89 or later with rustfmt and Clippy. The package has no external dependencies.

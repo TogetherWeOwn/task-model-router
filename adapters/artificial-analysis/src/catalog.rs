@@ -1,0 +1,325 @@
+use crate::{Kind, Metric, Result, State};
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Direction {
+    Higher,
+    Lower,
+    Contextual,
+}
+
+use Direction::{Contextual, Higher, Lower};
+
+struct Family {
+    prefix: &'static str,
+    unit: &'static str,
+    direction: Direction,
+    weight_group: &'static str,
+    fields: &'static [&'static str],
+}
+
+const MODEL: &[Family] = &[
+    Family {
+        prefix: "/evaluations",
+        unit: "index_points",
+        direction: Higher,
+        weight_group: "quality_composite",
+        fields: &[
+            "artificial_analysis_intelligence_index",
+            "artificial_analysis_coding_index",
+            "artificial_analysis_agentic_index",
+            "artificial_analysis_finance_and_accounting_index",
+            "artificial_analysis_strategy_and_ops_index",
+            "artificial_analysis_legal_index",
+            "artificial_analysis_healthcare_and_medical_index",
+            "artificial_analysis_engineering_index",
+            "artificial_analysis_economics_index",
+            "artificial_analysis_multilingual_index",
+            "aa_omniscience_index",
+        ],
+    },
+    Family {
+        prefix: "/evaluations",
+        unit: "fraction",
+        direction: Higher,
+        weight_group: "quality_component",
+        fields: &[
+            "tau2_telecom",
+            "tau_banking",
+            "terminalbench_hard",
+            "terminalbench_v2_1",
+            "terminalbench_v4_0",
+            "terminalbench_v4_1",
+            "terminalbench_science",
+            "automationbench_aa",
+            "gdp_pdf",
+            "scicode",
+            "aa_lcr",
+            "aa_omniscience_accuracy",
+            "aa_omniscience_non_hallucination_rate",
+            "ifbench",
+            "hle",
+            "gpqa_diamond",
+            "critpt",
+            "critpt_v2",
+            "critpt_v2_hard",
+            "hle_diamond",
+            "frontiercode_v1_1",
+            "frontiercode_v2_0",
+            "frontierphysics",
+            "gdpval_aa_normalized",
+            "mmmu_pro",
+        ],
+    },
+    Family {
+        prefix: "/evaluations",
+        unit: "elo",
+        direction: Higher,
+        weight_group: "quality_component",
+        fields: &["aa_briefcase_elo", "gdpval_aa_elo", "code2video_aa_elo"],
+    },
+    Family {
+        prefix: "/performance",
+        unit: "output_tokens_per_second",
+        direction: Higher,
+        weight_group: "latency",
+        fields: &["median_output_tokens_per_second"],
+    },
+    Family {
+        prefix: "/performance",
+        unit: "seconds",
+        direction: Lower,
+        weight_group: "latency",
+        fields: &[
+            "median_time_to_first_token_seconds",
+            "median_time_to_first_answer_token_seconds",
+            "median_end_to_end_response_time_seconds",
+        ],
+    },
+    Family {
+        prefix: "/pricing",
+        unit: "usd_per_million_tokens",
+        direction: Lower,
+        weight_group: "cost",
+        fields: &[
+            "price_1m_blended_3_to_1",
+            "price_1m_blended_7_to_2_to_1",
+            "price_1m_input_tokens",
+            "price_1m_output_tokens",
+            "price_1m_cache_hit_tokens",
+            "price_1m_cache_write_tokens",
+        ],
+    },
+    Family {
+        prefix: "/artificial_analysis_intelligence_index_cost/cost_per_task",
+        unit: "usd_per_task",
+        direction: Lower,
+        weight_group: "cost",
+        fields: &["total_cost", "input_cost", "reasoning_cost", "answer_cost"],
+    },
+    Family {
+        prefix: "/artificial_analysis_intelligence_index_cost",
+        unit: "usd",
+        direction: Contextual,
+        weight_group: "context",
+        fields: &["total_cost", "input_cost", "reasoning_cost", "answer_cost"],
+    },
+    Family {
+        prefix: "/artificial_analysis_intelligence_index_token_counts",
+        unit: "tokens",
+        direction: Contextual,
+        weight_group: "context",
+        fields: &[
+            "input_tokens",
+            "output_tokens",
+            "answer_tokens",
+            "reasoning_tokens",
+        ],
+    },
+    Family {
+        prefix: "",
+        unit: "tokens",
+        direction: Contextual,
+        weight_group: "context",
+        fields: &["context_window_tokens"],
+    },
+];
+
+const PERFORMANCE: &[Family] = &[
+    Family {
+        prefix: "",
+        unit: "seconds",
+        direction: Lower,
+        weight_group: "latency",
+        fields: &[
+            "mean_time_to_first_token_seconds",
+            "mean_time_to_first_answer_token_seconds",
+            "time_per_task_seconds",
+        ],
+    },
+    Family {
+        prefix: "",
+        unit: "output_tokens_per_second",
+        direction: Higher,
+        weight_group: "latency",
+        fields: &["mean_output_tokens_per_second"],
+    },
+    Family {
+        prefix: "",
+        unit: "fraction",
+        direction: Lower,
+        weight_group: "reliability",
+        fields: &["endpoint_error_rate"],
+    },
+];
+
+const AGENT: &[Family] = &[
+    Family {
+        prefix: "",
+        unit: "index_points",
+        direction: Higher,
+        weight_group: "quality_composite",
+        fields: &["coding_agent_index"],
+    },
+    Family {
+        prefix: "",
+        unit: "usd_per_task",
+        direction: Lower,
+        weight_group: "cost",
+        fields: &["cost_per_task"],
+    },
+    Family {
+        prefix: "",
+        unit: "seconds",
+        direction: Lower,
+        weight_group: "latency",
+        fields: &["time_per_task_seconds"],
+    },
+    Family {
+        prefix: "",
+        unit: "tokens_per_task",
+        direction: Contextual,
+        weight_group: "context",
+        fields: &[
+            "input_tokens_per_task",
+            "output_tokens_per_task",
+            "cache_read_tokens_per_task",
+            "total_tokens_per_task",
+        ],
+    },
+    Family {
+        prefix: "",
+        unit: "fraction",
+        direction: Contextual,
+        weight_group: "context",
+        fields: &["cache_hit_rate"],
+    },
+];
+
+const ARENA: &[Family] = &[
+    Family {
+        prefix: "",
+        unit: "elo",
+        direction: Higher,
+        weight_group: "quality_component",
+        fields: &["elo"],
+    },
+    Family {
+        prefix: "",
+        unit: "elo",
+        direction: Contextual,
+        weight_group: "context",
+        fields: &["ci_95"],
+    },
+];
+
+const SPEECH_TO_SPEECH: &[Family] = &[Family {
+    prefix: "",
+    unit: "fraction",
+    direction: Higher,
+    weight_group: "quality_component",
+    fields: &["bba_score", "fdb_score", "tau_voice_score"],
+}];
+
+const SPEECH_TO_TEXT: &[Family] = &[
+    Family {
+        prefix: "",
+        unit: "word_error_ratio",
+        direction: Lower,
+        weight_group: "quality_composite",
+        fields: &["aa_wer_index"],
+    },
+    Family {
+        prefix: "",
+        unit: "word_error_ratio",
+        direction: Lower,
+        weight_group: "quality_component",
+        fields: &[
+            "aa_agenttalk",
+            "voxpopuli_cleaned_aa",
+            "earnings_22_cleaned_aa",
+        ],
+    },
+];
+
+pub(crate) fn metrics(kind: Kind, row: &Value) -> Result<BTreeMap<String, Metric>> {
+    let mut metrics = BTreeMap::new();
+    match kind {
+        Kind::Model => {
+            add(&mut metrics, row, "", MODEL)?;
+            add(&mut metrics, row, "/performance_v3", PERFORMANCE)?;
+            for workload in ["1k", "10k", "100k", "multi_turn"] {
+                let prefix = format!("/performance_v3/workloads/{workload}");
+                if row.pointer(&prefix).is_some() {
+                    add(&mut metrics, row, &prefix, PERFORMANCE)?;
+                }
+            }
+        }
+        Kind::CodingAgent => add(&mut metrics, row, "", AGENT)?,
+        Kind::SpeechToSpeech => add(&mut metrics, row, "", SPEECH_TO_SPEECH)?,
+        Kind::SpeechToText => add(&mut metrics, row, "", SPEECH_TO_TEXT)?,
+        Kind::TextToImage
+        | Kind::ImageEditing
+        | Kind::TextToVideo
+        | Kind::ImageToVideo
+        | Kind::TextToVideoAudio
+        | Kind::ImageToVideoAudio
+        | Kind::TextToSpeech
+        | Kind::MusicInstrumental
+        | Kind::MusicWithVocals => add(&mut metrics, row, "", ARENA)?,
+    }
+    Ok(metrics)
+}
+
+fn add(
+    metrics: &mut BTreeMap<String, Metric>,
+    row: &Value,
+    parent: &str,
+    families: &[Family],
+) -> Result<()> {
+    for family in families {
+        for field in family.fields {
+            let path = format!("{parent}{}/{field}", family.prefix);
+            let (value, state) = match row.pointer(&path) {
+                Some(Value::Number(number)) => (Some(number.clone()), State::Measured),
+                Some(Value::Null) => (None, State::Null),
+                None => (None, State::Absent),
+                Some(_) => return Err(format!("expected numeric value or null at {path}")),
+            };
+            metrics.insert(
+                path,
+                Metric {
+                    value,
+                    state,
+                    unit: family.unit,
+                    direction: family.direction,
+                    weight_group: family.weight_group,
+                },
+            );
+        }
+    }
+    Ok(())
+}
