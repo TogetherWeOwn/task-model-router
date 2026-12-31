@@ -253,3 +253,79 @@ fn assert_rejected(input: &str) {
     assert!(result.stdout.is_empty());
     assert!(!result.stderr.is_empty());
 }
+
+#[test]
+fn rejects_negative_token_prices() {
+    assert_rejected(&EXTRACT.replace(
+        "\"price_1m_input_tokens\": 0",
+        "\"price_1m_input_tokens\": -1e-500",
+    ));
+}
+
+#[test]
+fn rejects_cache_hit_rate_above_one() {
+    assert_rejected(&EXTRACT.replace(
+        "\"coding_agent_index\": 50",
+        "\"coding_agent_index\": 50, \"cache_hit_rate\": 1.000000000000000001",
+    ));
+}
+
+#[test]
+fn rejects_wrong_workload_container_type() {
+    let mut input: Value = serde_json::from_str(EXTRACT).unwrap();
+    input["sources"]["page"]["response"]["data"][0]["performance_v3"]["workloads"] = json!([]);
+    assert_rejected(&input.to_string());
+}
+
+#[test]
+fn validates_each_numeric_domain_and_preserves_vendor_units() {
+    let mut input: Value = serde_json::from_str(EXTRACT).unwrap();
+    let row = &mut input["sources"]["page"]["response"]["data"][0];
+    row["evaluations"]["aa_omniscience_index"] = json!(-10);
+    row["context_window_tokens"] = serde_json::from_str("1.2e3").unwrap();
+    row["performance_v3"]["workloads"]["multi_turn"] = Value::Null;
+    row["performance_v3"]["workloads"]["future_workload"] = json!({"future_stat":2});
+    let good = input.to_string();
+    let output = report(&run(&good));
+    let metrics = &output["records"][2]["metrics"];
+    assert_eq!(metrics["/evaluations/aa_omniscience_index"]["value"], -10);
+    assert_eq!(
+        metrics["/context_window_tokens"]["value"].to_string(),
+        "1.2e+3"
+    );
+    assert_eq!(
+        metrics["/performance_v3/workloads/multi_turn/mean_output_tokens_per_second"]["state"],
+        "absent"
+    );
+    assert_eq!(
+        output["records"][2]["numeric_fields_without_definition"],
+        json!([
+            "/evaluations/experimental~1with~0punctuation/0/trial",
+            "/performance_v3/workloads/future_workload/future_stat"
+        ])
+    );
+    for (field, invalid) in [
+        (
+            "\"aa_omniscience_index\":-10",
+            "\"aa_omniscience_index\":-101",
+        ),
+        (
+            "\"context_window_tokens\":1.2e+3",
+            "\"context_window_tokens\":0.1",
+        ),
+        (
+            "\"mean_time_to_first_token_seconds\":2",
+            "\"mean_time_to_first_token_seconds\":-2",
+        ),
+        (
+            "\"mean_output_tokens_per_second\":0",
+            "\"mean_output_tokens_per_second\":-3",
+        ),
+        ("\"multi_turn\":null", "\"multi_turn\":false"),
+        ("\"ifbench\":null", "\"ifbench\":1.01"),
+    ] {
+        let changed = good.replace(field, invalid);
+        assert_ne!(changed, good, "{field}");
+        assert_rejected(&changed);
+    }
+}

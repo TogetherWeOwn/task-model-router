@@ -78,9 +78,15 @@ Source keys, versions, record IDs, model IDs, and efforts use
 refer to supplied rows. The importer accepts at most 64 MiB total input
 and source responses nested up to 64 levels. It rejects duplicate JSON
 keys and duplicate row IDs within a source. It validates metric object
-shapes, the documented Coding Agent Index range of 0 through 100, nonnegative
-word-error ratios, and calendar dates for Performance v3 buckets. Invalid
-input exits 1 with a diagnostic and empty stdout. Discard output on a write failure.
+shapes, including Performance v3 workloads, and calendar dates for
+Performance v3 buckets. Amounts, durations, throughput, confidence-interval
+widths, and word-error ratios must be nonnegative. Fraction metrics use
+0 through 1. Whole-token fields require integral counts, and per-task token
+averages may be fractional. Coding Agent Index uses 0 through 100.
+AA-Omniscience net scores use −100 through 100. Other index and Elo values
+keep their vendor scale. The importer validates the source decimal directly
+and retains its original unit and precision. Invalid input exits 1 with a
+diagnostic and empty stdout. Discard output on a write failure.
 
 ## Ranking interface
 
@@ -149,6 +155,7 @@ observations. The version 1 snapshot and baseline scoring format are
 independent consumers with their own constraints.
 
 Catalog sources include the [API reference](https://artificialanalysis.ai/data-api/docs/reference),
+[AA-Omniscience methodology](https://artificialanalysis.ai/evaluations/omniscience),
 [language model methodology](https://artificialanalysis.ai/methodology/),
 [performance methodology](https://artificialanalysis.ai/methodology/performance-benchmarking),
 [speech reasoning methodology](https://artificialanalysis.ai/methodology/speech-to-speech-benchmarking)
