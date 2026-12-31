@@ -93,6 +93,28 @@ The producer counts unended, unexpired harness-switch remote runs as a
 lower bound on external work. It rejects a smaller count. It never adds
 that lower bound to the supplied count.
 
+## Optional Codex observations
+
+Both admission and launch verification can read existing harness-switch
+status metadata under `$HOME/.local/state/task-model-router/observations/codex`.
+Keep the status-only state directory separate from live wrapper state.
+The producer never runs a status probe or writes there.
+
+The private directories and files must belong to the installation owner.
+Use mode 0700 directories and 0600 files. The JSON filenames must exactly
+match the rotating roster. Lock files are ignored. Both reads must agree.
+A missing or unusable source leaves the live evidence and its gaps in place.
+
+A slot can use a separate reading when its live window lacks fresh proof or
+its effort rows are absent. Both accounts must be available. The listing
+must be current after both sign-ins, agree with the live model map and
+preserve existing efforts. Refusals block supplementation. Every window
+must match by key, duration and exact reset. Each status reading needs its
+own fresh timestamp after both sign-ins. Consumption cannot decrease
+within a cycle. The producer uses whole readings and keeps the original
+account timestamp, holds and new-session threshold. It records
+`supplemented` per slot in the private audit.
+
 ## When the result defers
 
 - The producer queries the current T3 catalog without requesting a provider

@@ -90,7 +90,7 @@ fn capture(
     let live = host::catalog(home)?;
     let local = resources(home).and_then(|r| local::observe(home, r)).ok();
     let remote = host::remote(&paths.state_dir, start)?;
-    let (snapshot, slots) = host::capture(paths, &key)?;
+    let (snapshot, slots) = host::capture(paths, &key, &root)?;
     let reconciled = clear_before && host::clear(&ledger)?;
     if !reconciled {
         gaps.insert("reconcile_router_work");
@@ -237,7 +237,7 @@ pub fn verify_launch(
     let live = host::catalog(&home)?;
     let report =
         String::from_utf8(read(&root.join("report.json"), true)?).map_err(|_| "invalid report")?;
-    let (fresh, slots) = host::capture(&paths, &key)?;
+    let (fresh, slots) = host::capture(&paths, &key, &root)?;
     validate_rotation(reserved, &fresh)?;
     let (pairs, _) = catalog::bind(approved, live, &slots, &report, now()?)?;
     if slots.values().any(|slot| !slot.gaps.is_empty())
