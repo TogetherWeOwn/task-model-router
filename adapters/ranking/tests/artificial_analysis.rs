@@ -178,3 +178,66 @@ fn rejects_an_unknown_contract_or_a_dangling_mapped_source() {
         Err(ImportError::MissingSource(_))
     ));
 }
+
+#[test]
+fn ambiguous_agent_configurations_do_not_enter_unscoped_evidence() {
+    let latency = mapped(
+        "agent",
+        "high",
+        json!({
+            "/coding_agent_index": measure(45.0, "index_points", "higher"),
+            "/time_per_task_seconds": measure(30.0, "seconds", "lower")
+        }),
+    );
+    let mut cost = mapped(
+        "agent",
+        "high",
+        json!({
+            "/cost_per_task": measure(1.0, "usd_per_task", "lower")
+        }),
+    );
+    cost["record_id"] = json!("different-agent");
+    let language = mapped(
+        "models",
+        "high",
+        json!({
+            "/evaluations/artificial_analysis_intelligence_index": measure(60.0, "index_points", "higher"),
+        }),
+    );
+    let baseline =
+        Baseline::from_report(&report(vec![latency, cost, language]).to_string()).unwrap();
+    let common = baseline.measurements("sable", "high");
+    assert_eq!(common.len(), 1);
+    assert_eq!(
+        common[0].metric,
+        Metric::QualityIndex {
+            class: TaskClass::General
+        }
+    );
+}
+
+#[test]
+fn conflicting_metric_keys_are_rejected_even_if_valid_values_follow() {
+    let field = "/evaluations/artificial_analysis_intelligence_index";
+    let language = mapped(
+        "models",
+        "high",
+        json!({
+            field: measure(85.0, "index_points", "higher")
+        }),
+    );
+    let input = report(vec![language]).to_string();
+    assert_eq!(
+        Baseline::from_report(&input)
+            .unwrap()
+            .measurements("sable", "high")[0]
+            .value,
+        85.0
+    );
+    let key = format!(r#""{field}":"#);
+    let duplicate = format!(r#"{key}{},{key}"#, measure(0.0, "index_points", "higher"));
+    assert!(matches!(
+        Baseline::from_report(&input.replacen(&key, &duplicate, 1)),
+        Err(ImportError::Json(_))
+    ));
+}

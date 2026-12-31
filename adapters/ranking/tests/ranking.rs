@@ -429,3 +429,47 @@ fn rejects_duplicate_candidate_and_json_pool_keys() {
     assert_ne!(duplicate, json);
     assert!(serde_json::from_str::<RankingInput>(&duplicate).is_err());
 }
+
+#[test]
+fn rejects_malformed_json_pin_before_it_can_fall_back() {
+    let request = input(vec![
+        candidate("sable", "low", 1, "a"),
+        candidate("sable", "high", 3, "a"),
+    ]);
+    let mut snapshot = serde_json::to_value(&request).unwrap();
+    snapshot["task"]["pin"] = serde_json::json!({"model":"sable","effort":"high"});
+    let pinned = serde_json::from_value(snapshot.clone()).unwrap();
+    assert_eq!(selected(&rank(&pinned).unwrap()).0.key.effort, "high");
+
+    snapshot["task"]["pin"] = serde_json::json!({"model":"sable","reasoning_effort":"high"});
+    assert!(serde_json::from_value::<RankingInput>(snapshot).is_err());
+}
+
+#[test]
+fn impossible_usage_requires_a_fresh_observation() {
+    let mut request = input(vec![candidate("sable", "low", 1, "a")]);
+    for cycle in [
+        percent(10_001, 300, 18_000).cycle,
+        WindowCycle::VerifiedIdle { used_bps: 10_001 },
+    ] {
+        request.pools.get_mut("a").unwrap().windows.insert(
+            "weekly".into(),
+            Window {
+                observed_at: NOW,
+                cycle,
+            },
+        );
+        let ranking = rank(&request).unwrap();
+        let PoolStatus::Excluded { blockers } = &ranking.choices[0].pools["a"] else {
+            panic!("impossible usage qualified");
+        };
+        assert_eq!(
+            blockers[0].reason,
+            Exclusion::CapacityUnknown {
+                issue: CapacityIssue::InvalidWindow,
+                window: Some("weekly".into()),
+            }
+        );
+        assert_eq!(blockers[0].retry, Retry::CapacityRefresh { reset_at: None });
+    }
+}
