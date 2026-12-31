@@ -1,16 +1,21 @@
 //! Read ranked evidence from the saved Artificial Analysis importer report.
 
-use crate::{Measurement, Metric, Provenance, TaskClass};
+use crate::{Measurement, Metric, Provenance, TaskClass, unique_map};
 use chrono::{DateTime, NaiveDate};
 use serde::Deserialize;
 use serde_json::Number;
-use std::{collections::BTreeMap, fmt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
 #[derive(Debug)]
 pub enum ImportError {
     Json(serde_json::Error),
     UnsupportedVersion { schema: u32, catalog: u32 },
     MissingSource(String),
+    DuplicateRecord { source: String, record_id: String },
+    ConflictingMapping { record_id: String },
 }
 
 impl fmt::Display for ImportError {
@@ -25,6 +30,18 @@ impl fmt::Display for ImportError {
             }
             Self::MissingSource(source) => {
                 write!(out, "missing Artificial Analysis source {source}")
+            }
+            Self::DuplicateRecord { source, record_id } => {
+                write!(
+                    out,
+                    "duplicate Artificial Analysis record {record_id} in {source}"
+                )
+            }
+            Self::ConflictingMapping { record_id } => {
+                write!(
+                    out,
+                    "conflicting Artificial Analysis mappings for {record_id}"
+                )
             }
         }
     }
@@ -42,7 +59,13 @@ impl std::error::Error for ImportError {
 /// Measurements keyed by the model and effort in the importer's mapping.
 /// Apply them only to dispatcher rows covered by that mapping.
 #[derive(Debug, Default)]
-pub struct Baseline(BTreeMap<String, BTreeMap<String, Vec<Measurement>>>);
+pub struct Baseline(BTreeMap<String, BTreeMap<String, PairEvidence>>);
+
+#[derive(Debug, Default)]
+struct PairEvidence {
+    generic: Vec<Measurement>,
+    agents: BTreeMap<(String, String), Vec<Measurement>>,
+}
 
 impl Baseline {
     pub fn from_report(json: &str) -> Result<Self, ImportError> {
@@ -54,39 +77,85 @@ impl Baseline {
             });
         }
         let mut baseline = Self::default();
-        for record in report.records {
-            let Some(candidate) = &record.candidate else {
-                continue;
-            };
+        let mut records = BTreeSet::new();
+        let mut bindings = BTreeMap::new();
+        for record in &report.records {
+            if !records.insert((&record.source, &record.record_id)) {
+                return Err(ImportError::DuplicateRecord {
+                    source: record.source.clone(),
+                    record_id: record.record_id.clone(),
+                });
+            }
             let source = report
                 .input
                 .sources
                 .get(&record.source)
                 .ok_or_else(|| ImportError::MissingSource(record.source.clone()))?;
-            let Some(captured_at) = source.captured_at.as_ref().and_then(unix_seconds) else {
+            let (Some(candidate), Some(scope)) = (&record.candidate, source.endpoint.scope())
+            else {
                 continue;
             };
-            let extracted = baseline
+            let pair = (&candidate.model, &candidate.effort);
+            if bindings
+                .insert((scope, &record.record_id), pair)
+                .is_some_and(|prior| prior != pair)
+            {
+                return Err(ImportError::ConflictingMapping {
+                    record_id: record.record_id.clone(),
+                });
+            }
+            let evidence = baseline
                 .0
                 .entry(candidate.model.clone())
                 .or_default()
                 .entry(candidate.effort.clone())
                 .or_default();
-            append(
-                extracted,
-                &report.input,
-                source.endpoint,
-                captured_at,
-                &record,
-            );
+            let extracted = match scope {
+                Scope::Model => &mut evidence.generic,
+                Scope::CodingAgent => evidence
+                    .agents
+                    .entry((record.source.clone(), record.record_id.clone()))
+                    .or_default(),
+            };
+            if let Some(captured_at) = source.captured_at.as_ref().and_then(unix_seconds) {
+                append(extracted, &report.input, scope, captured_at, record);
+            }
+        }
+        for evidence in baseline.0.values_mut().flat_map(BTreeMap::values_mut) {
+            if evidence.agents.len() == 1 {
+                evidence
+                    .generic
+                    .extend(evidence.agents.values().flatten().cloned());
+            }
         }
         Ok(baseline)
     }
 
+    /// Return model measurements and coding-agent measurements when exactly
+    /// one agent record maps to the pair.
     pub fn measurements(&self, model: &str, effort: &str) -> &[Measurement] {
         self.0
             .get(model)
             .and_then(|efforts| efforts.get(effort))
+            .map_or(&[], |evidence| &evidence.generic)
+    }
+
+    /// Return evidence from the exact coding-agent record verified for the launch.
+    pub fn coding_agent_measurements(
+        &self,
+        model: &str,
+        effort: &str,
+        source: &str,
+        record_id: &str,
+    ) -> &[Measurement] {
+        self.0
+            .get(model)
+            .and_then(|efforts| efforts.get(effort))
+            .and_then(|evidence| {
+                evidence
+                    .agents
+                    .get(&(source.to_owned(), record_id.to_owned()))
+            })
             .map_or(&[], Vec::as_slice)
     }
 }
@@ -103,6 +172,7 @@ struct Report {
 struct Capture {
     extract_version: String,
     mapping_version: String,
+    #[serde(deserialize_with = "unique_map")]
     sources: BTreeMap<String, Source>,
 }
 
@@ -123,16 +193,34 @@ enum Endpoint {
     Other,
 }
 
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum Scope {
+    Model,
+    CodingAgent,
+}
+
+impl Endpoint {
+    fn scope(self) -> Option<Scope> {
+        match self {
+            Self::Models | Self::ModelsFree | Self::ModelDetail => Some(Scope::Model),
+            Self::CodingAgents => Some(Scope::CodingAgent),
+            Self::Other => None,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct Record {
     source: String,
     record_id: String,
     candidate: Option<Pair>,
     performance_bucket_date: Option<String>,
+    #[serde(deserialize_with = "unique_map")]
     metrics: BTreeMap<String, Observed>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Pair {
     model: String,
     effort: String,
@@ -163,7 +251,7 @@ impl Record {
 fn append(
     extracted: &mut Vec<Measurement>,
     capture: &Capture,
-    endpoint: Endpoint,
+    scope: Scope,
     captured_at: u64,
     record: &Record,
 ) {
@@ -186,8 +274,8 @@ fn append(
         });
     };
 
-    match endpoint {
-        Endpoint::Models | Endpoint::ModelsFree | Endpoint::ModelDetail => {
+    match scope {
+        Scope::Model => {
             let indices = [
                 (General, "intelligence"),
                 (Coding, "coding"),
@@ -263,7 +351,7 @@ fn append(
                 }
             }
         }
-        Endpoint::CodingAgents => {
+        Scope::CodingAgent => {
             for (metric, field, unit, direction) in [
                 (
                     QualityIndex { class: CodingAgent },
@@ -289,7 +377,6 @@ fn append(
                 }
             }
         }
-        Endpoint::Other => {}
     }
 }
 

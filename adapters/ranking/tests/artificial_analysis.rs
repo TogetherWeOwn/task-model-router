@@ -29,7 +29,7 @@ fn report(records: Vec<Value>) -> Value {
 
 fn mapped(source: &str, effort: &str, metrics: Value) -> Value {
     json!({
-        "source": source, "record_id": "sample", "pointer": "/data/0",
+        "source": source, "record_id": format!("{source}-sample"), "pointer": "/data/0",
         "candidate": { "model": "sable", "effort": effort },
         "performance_bucket_date": null, "metrics": metrics
     })
@@ -176,5 +176,139 @@ fn rejects_an_unknown_contract_or_a_dangling_mapped_source() {
     assert!(matches!(
         Baseline::from_report(&missing.to_string()),
         Err(ImportError::MissingSource(_))
+    ));
+}
+
+#[test]
+fn ambiguous_agent_configurations_do_not_enter_unscoped_evidence() {
+    let latency = mapped(
+        "agent",
+        "high",
+        json!({
+            "/coding_agent_index": measure(45.0, "index_points", "higher"),
+            "/time_per_task_seconds": measure(30.0, "seconds", "lower")
+        }),
+    );
+    let mut cost = mapped(
+        "agent",
+        "high",
+        json!({
+            "/cost_per_task": measure(1.0, "usd_per_task", "lower")
+        }),
+    );
+    cost["record_id"] = json!("different-agent");
+    let language = mapped(
+        "models",
+        "high",
+        json!({
+            "/evaluations/artificial_analysis_intelligence_index": measure(60.0, "index_points", "higher"),
+        }),
+    );
+    let baseline =
+        Baseline::from_report(&report(vec![latency, cost, language]).to_string()).unwrap();
+    let common = baseline.measurements("sable", "high");
+    assert_eq!(common.len(), 1);
+    assert_eq!(
+        common[0].metric,
+        Metric::QualityIndex {
+            class: TaskClass::General
+        }
+    );
+    let setup_a = baseline.coding_agent_measurements("sable", "high", "agent", "agent-sample");
+    let setup_b = baseline.coding_agent_measurements("sable", "high", "agent", "different-agent");
+    assert!(
+        setup_a
+            .iter()
+            .any(|m| m.metric == Metric::CodingAgentTaskSeconds)
+    );
+    assert!(
+        setup_a
+            .iter()
+            .all(|m| m.metric != Metric::CodingAgentCostUsd)
+    );
+    assert_eq!(setup_b.len(), 1);
+    assert_eq!(setup_b[0].metric, Metric::CodingAgentCostUsd);
+    assert!(
+        baseline
+            .coding_agent_measurements("sable", "low", "agent", "agent-sample")
+            .is_empty()
+    );
+    assert!(
+        baseline
+            .coding_agent_measurements("sable", "high", "models", "agent-sample")
+            .is_empty()
+    );
+}
+
+#[test]
+fn rejects_conflicting_pair_bindings_and_duplicate_source_records() {
+    let language = mapped("models", "low", json!({}));
+    let duplicate = report(vec![language.clone(), language.clone()]);
+    assert!(matches!(
+        Baseline::from_report(&duplicate.to_string()),
+        Err(ImportError::DuplicateRecord { .. })
+    ));
+
+    let mut conflicting = mapped("detail", "high", json!({}));
+    conflicting["record_id"] = language["record_id"].clone();
+    assert!(matches!(
+        Baseline::from_report(&report(vec![language, conflicting]).to_string()),
+        Err(ImportError::ConflictingMapping { .. })
+    ));
+}
+
+#[test]
+fn recaptures_and_undated_agent_records_require_explicit_scope() {
+    let agent = mapped(
+        "agent",
+        "high",
+        json!({
+            "/time_per_task_seconds": measure(9.0, "seconds", "lower")
+        }),
+    );
+    let mut second = agent.clone();
+    second["source"] = json!("agent-two");
+    let mut input = report(vec![agent, second]);
+    input["input"]["sources"]["agent-two"] = json!({
+        "endpoint": "coding_agents", "captured_at": null, "response": {}
+    });
+    let baseline = Baseline::from_report(&input.to_string()).unwrap();
+    assert!(baseline.measurements("sable", "high").is_empty());
+    assert_eq!(
+        baseline
+            .coding_agent_measurements("sable", "high", "agent", "agent-sample")
+            .len(),
+        1
+    );
+    assert!(
+        baseline
+            .coding_agent_measurements("sable", "high", "agent-two", "agent-sample")
+            .is_empty()
+    );
+}
+
+#[test]
+fn conflicting_metric_keys_are_rejected_even_if_valid_values_follow() {
+    let field = "/evaluations/artificial_analysis_intelligence_index";
+    let language = mapped(
+        "models",
+        "high",
+        json!({
+            field: measure(85.0, "index_points", "higher")
+        }),
+    );
+    let input = report(vec![language]).to_string();
+    assert_eq!(
+        Baseline::from_report(&input)
+            .unwrap()
+            .measurements("sable", "high")[0]
+            .value,
+        85.0
+    );
+    let key = format!(r#""{field}":"#);
+    let duplicate = format!(r#"{key}{},{key}"#, measure(0.0, "index_points", "higher"));
+    assert!(matches!(
+        Baseline::from_report(&input.replacen(&key, &duplicate, 1)),
+        Err(ImportError::Json(_))
     ));
 }
