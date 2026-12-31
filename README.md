@@ -12,6 +12,8 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --all-targets
 cargo test --locked --offline --manifest-path adapters/capacity/Cargo.toml
 cargo test --locked --offline --manifest-path adapters/reservations/Cargo.toml
+cargo test --locked --offline --manifest-path adapters/outcomes/Cargo.toml
+cargo test --locked --offline --manifest-path adapters/assignment-record/Cargo.toml
 ```
 
 The [version 1 contract](docs/contract.md) defines the offline snapshot and decision.
@@ -130,8 +132,12 @@ threads and processes. They must share a clock, mapping and current quota
 source. Supply the latest observations on each call. The lock covers expiry,
 ranking and commit. It cannot order external updates or detect a superseded
 but still fresh quota file. No account selection or network calls occur.
-The ledger stores active request contents and keeps finished IDs permanently.
-Use it for small workloads. Call `Ledger::release` after work stops or let
+The ledger keeps finished IDs and selected requests permanently.
+The [assignment recorder](adapters/assignment-record/README.md) also stores
+the exact snapshot and decision with the reservation for crash recovery.
+It accepts model-input JSON with candidate or effort mappings. Run
+`assignment-record recover ROOT ID ATTEMPT` to restore the original record
+without starting work. Use it for small workloads. Call `Ledger::release` after work stops or let
 the next operation reclaim expired holds.
 
 ### Lower-level Rust API

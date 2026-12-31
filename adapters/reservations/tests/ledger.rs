@@ -280,3 +280,45 @@ fn interrupted_write_preserves_prior_commit_and_unlocks_ledger() {
         Ok(Reservation::Created(_))
     ));
 }
+
+#[test]
+fn release_preserves_history_without_granting_a_lease() {
+    use reservations::{Choice, History};
+
+    let dir = Fixture::new();
+    let ledger = dir.open();
+    let selected = Choice {
+        bucket_id: "shared".into(),
+        candidate_id: "original".into(),
+        ceiling: 1,
+    };
+    let evidence = Some("snapshot\ndecision".to_owned());
+    let Some((_, Reservation::Created(lease))) = ledger
+        .choose_with_evidence("job", "request", 60, |_, _| {
+            Ok(Some((selected.clone(), evidence.clone())))
+        })
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(dir.open().release("job").unwrap());
+    assert!(!ledger.release("job").unwrap());
+    ledger.reserve("new", &[bucket("shared", 1)], 60).unwrap();
+    assert!(matches!(
+        ledger.choose_with("job", "request", 60, |_, _| panic!()),
+        Err(Error::Finished)
+    ));
+    assert!(matches!(
+        ledger.history("job", "different"),
+        Err(Error::Conflict)
+    ));
+    assert_eq!(
+        dir.open().history("job", "request").unwrap(),
+        Some(History {
+            choice: selected,
+            expires_at: lease.expires_at,
+            evidence,
+        })
+    );
+    assert_eq!(ledger.snapshot().unwrap(), [count("shared", 1)]);
+}

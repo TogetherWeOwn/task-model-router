@@ -67,18 +67,31 @@ impl From<io::Error> for Error {
     }
 }
 
-struct Active {
+/// Historical facts about a selection. This never authorizes work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct History {
+    pub choice: Choice,
+    pub expires_at: SystemTime,
+    pub evidence: Option<String>,
+}
+
+struct Record {
+    live: bool,
     lease: Lease,
     hold: Hold,
 }
 
 enum Hold {
     Buckets(BTreeSet<String>),
-    Selected { request: String, choice: Choice },
+    Selected {
+        request: String,
+        choice: Choice,
+        evidence: Option<String>,
+    },
 }
 
 // Retain finished IDs so delayed retries cannot start a second lease.
-type Assignments = BTreeMap<String, Option<Active>>;
+type Assignments = BTreeMap<String, Option<Record>>;
 
 fn token(id: &str) -> bool {
     !id.is_empty()
@@ -89,7 +102,7 @@ fn token(id: &str) -> bool {
 
 fn counts(assignments: &Assignments) -> BTreeMap<&str, u64> {
     let mut totals = BTreeMap::new();
-    for active in assignments.values().flatten() {
+    for active in assignments.values().flatten().filter(|r| r.live) {
         match &active.hold {
             Hold::Buckets(ids) => {
                 for id in ids {
@@ -170,7 +183,7 @@ impl Ledger {
         }
         self.transaction(|entries, now| {
             if let Some(record) = entries.get(assignment) {
-                let active = record.as_ref().ok_or(Error::Finished)?;
+                let active = record.as_ref().filter(|r| r.live).ok_or(Error::Finished)?;
                 if !matches!(&active.hold, Hold::Buckets(existing) if *existing == ids) {
                     return Err(Error::Conflict);
                 }
@@ -187,7 +200,8 @@ impl Ledger {
             };
             entries.insert(
                 assignment.to_owned(),
-                Some(Active {
+                Some(Record {
+                    live: true,
                     lease,
                     hold: Hold::Buckets(ids),
                 }),
@@ -207,6 +221,23 @@ impl Ledger {
         ttl_seconds: u64,
         choose: impl FnOnce(SystemTime, &[ReservedCount]) -> Result<Option<Choice>, Error>,
     ) -> Result<Option<(Choice, Reservation)>, Error> {
+        self.choose_with_evidence(assignment, request, ttl_seconds, |now, counts| {
+            Ok(choose(now, counts)?.map(|choice| (choice, None)))
+        })
+    }
+
+    /// Like choose_with, atomically storing optional recovery data alongside
+    /// the choice. Only a new selection can set this data.
+    pub fn choose_with_evidence(
+        &self,
+        assignment: &str,
+        request: &str,
+        ttl_seconds: u64,
+        choose: impl FnOnce(
+            SystemTime,
+            &[ReservedCount],
+        ) -> Result<Option<(Choice, Option<String>)>, Error>,
+    ) -> Result<Option<(Choice, Reservation)>, Error> {
         if !token(assignment)
             || request.is_empty()
             || !(1..=MAX_LEASE_SECONDS).contains(&ttl_seconds)
@@ -215,11 +246,12 @@ impl Ledger {
         }
         self.transaction(|entries, now| {
             if let Some(record) = entries.get(assignment) {
-                let active = record.as_ref().ok_or(Error::Finished)?;
+                let active = record.as_ref().filter(|r| r.live).ok_or(Error::Finished)?;
                 match &active.hold {
                     Hold::Selected {
                         request: prior,
                         choice,
+                        ..
                     } if prior == request => {
                         return Ok((
                             Some((choice.clone(), Reservation::Existing(active.lease))),
@@ -230,7 +262,7 @@ impl Ledger {
                 }
             }
             let used = counts(entries);
-            let Some(choice) = choose(now, &rows(&used))? else {
+            let Some((choice, evidence)) = choose(now, &rows(&used))? else {
                 return Ok((None, false));
             };
             if !token(&choice.bucket_id) || !token(&choice.candidate_id) {
@@ -249,15 +281,50 @@ impl Ledger {
             };
             entries.insert(
                 assignment.to_owned(),
-                Some(Active {
+                Some(Record {
+                    live: true,
                     lease,
                     hold: Hold::Selected {
                         request: request.to_owned(),
                         choice: choice.clone(),
+                        evidence,
                     },
                 }),
             );
             Ok((Some((choice, Reservation::Created(lease))), true))
+        })
+    }
+
+    /// Look up a committed selection even after release or expiry.
+    /// No quota checks or new reservations are performed.
+    pub fn history(&self, assignment: &str, request: &str) -> Result<Option<History>, Error> {
+        if !token(assignment) || request.is_empty() {
+            return Err(Error::InvalidInput);
+        }
+        self.transaction(|entries, _| {
+            let Some(entry) = entries.get(assignment) else {
+                return Ok((None, false));
+            };
+            let record = entry.as_ref().ok_or(Error::Finished)?;
+            let Hold::Selected {
+                request: prior,
+                choice,
+                evidence,
+            } = &record.hold
+            else {
+                return Err(Error::Conflict);
+            };
+            if prior != request {
+                return Err(Error::Conflict);
+            }
+            Ok((
+                Some(History {
+                    choice: choice.clone(),
+                    expires_at: record.lease.expires_at,
+                    evidence: evidence.clone(),
+                }),
+                false,
+            ))
         })
     }
 
@@ -267,7 +334,10 @@ impl Ledger {
             return Err(Error::InvalidInput);
         }
         self.transaction(|entries, _| {
-            let removed = entries.get_mut(assignment).and_then(Option::take).is_some();
+            let removed = entries
+                .get_mut(assignment)
+                .and_then(Option::as_mut)
+                .is_some_and(|record| std::mem::take(&mut record.live));
             Ok((removed, removed))
         })
     }
@@ -295,9 +365,9 @@ impl Ledger {
         };
         let now = SystemTime::now();
         let mut expired = false;
-        for record in entries.values_mut() {
-            if record.as_ref().is_some_and(|a| a.lease.expires_at <= now) {
-                *record = None;
+        for record in entries.values_mut().flatten() {
+            if record.live && record.lease.expires_at <= now {
+                record.live = false;
                 expired = true;
             }
         }
@@ -314,20 +384,29 @@ impl Ledger {
         writeln!(file, "reservations-v1")?;
         for (id, record) in entries {
             write!(file, "{id}")?;
-            if let Some(active) = record {
-                let deadline = active
+            if let Some(record) =
+                record.filter(|r| r.live || matches!(r.hold, Hold::Selected { .. }))
+            {
+                if !record.live {
+                    write!(file, " finished")?;
+                }
+                let deadline = record
                     .lease
                     .expires_at
                     .duration_since(UNIX_EPOCH)
                     .map_err(io::Error::other)?;
                 write!(file, " {} {}", deadline.as_secs(), deadline.subsec_nanos())?;
-                match active.hold {
+                match record.hold {
                     Hold::Buckets(ids) => {
                         for bucket in ids {
                             write!(file, " {bucket}")?;
                         }
                     }
-                    Hold::Selected { request, choice } => {
+                    Hold::Selected {
+                        request,
+                        choice,
+                        evidence,
+                    } => {
                         // ':' cannot be a legacy bucket ID. Hex keeps arbitrary
                         // request bytes within one space-delimited field.
                         write!(
@@ -335,8 +414,10 @@ impl Ledger {
                             " : {} {} {} ",
                             choice.bucket_id, choice.candidate_id, choice.ceiling
                         )?;
-                        for byte in request.bytes() {
-                            write!(file, "{byte:02x}")?;
+                        write_hex(&mut file, &request)?;
+                        if let Some(data) = evidence {
+                            write!(file, " ")?;
+                            write_hex(&mut file, &data)?;
                         }
                     }
                 }
@@ -352,6 +433,13 @@ impl Ledger {
     }
 }
 
+fn write_hex(file: &mut impl Write, value: &str) -> io::Result<()> {
+    for byte in value.bytes() {
+        write!(file, "{byte:02x}")?;
+    }
+    Ok(())
+}
+
 fn decode(data: &str) -> Result<Assignments, Error> {
     let body = data
         .strip_prefix("reservations-v1\n")
@@ -362,6 +450,12 @@ fn decode(data: &str) -> Result<Assignments, Error> {
         let mut fields = line.split(' ');
         let id = fields.next().filter(|id| token(id)).ok_or(Error::Corrupt)?;
         let record = if let Some(deadline) = fields.next() {
+            let live = deadline != "finished";
+            let deadline = if live {
+                deadline
+            } else {
+                fields.next().ok_or(Error::Corrupt)?
+            };
             let seconds = deadline.parse().map_err(|_| Error::Corrupt)?;
             let nanos = fields
                 .next()
@@ -371,7 +465,8 @@ fn decode(data: &str) -> Result<Assignments, Error> {
             let expires_at = UNIX_EPOCH
                 .checked_add(Duration::new(seconds, nanos))
                 .ok_or(Error::Corrupt)?;
-            Some(Active {
+            Some(Record {
+                live,
                 lease: Lease { expires_at },
                 hold: decode_hold(fields)?,
             })
@@ -403,21 +498,29 @@ fn decode_hold(mut fields: std::str::Split<'_, char>) -> Result<Hold, Error> {
         .and_then(|s| s.parse().ok())
         .filter(|&n| n > 0)
         .ok_or(Error::Corrupt)?;
-    let hex = fields.next().ok_or(Error::Corrupt)?;
-    if fields.next().is_some() || hex.is_empty() || !hex.len().is_multiple_of(2) || !hex.is_ascii()
-    {
+    let request = read_hex(fields.next().ok_or(Error::Corrupt)?)?;
+    let evidence = fields.next().map(read_hex).transpose()?;
+    if request.is_empty() || fields.next().is_some() {
         return Err(Error::Corrupt);
     }
-    let bytes = (0..hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).map_err(|_| Error::Corrupt))
-        .collect::<Result<Vec<_>, _>>()?;
     Ok(Hold::Selected {
-        request: String::from_utf8(bytes).map_err(|_| Error::Corrupt)?,
+        request,
+        evidence,
         choice: Choice {
             bucket_id: bucket_id.to_owned(),
             candidate_id: candidate_id.to_owned(),
             ceiling,
         },
     })
+}
+
+fn read_hex(hex: &str) -> Result<String, Error> {
+    if !hex.len().is_multiple_of(2) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::Corrupt);
+    }
+    let bytes = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).map_err(|_| Error::Corrupt))
+        .collect::<Result<Vec<_>, _>>()?;
+    String::from_utf8(bytes).map_err(|_| Error::Corrupt)
 }
