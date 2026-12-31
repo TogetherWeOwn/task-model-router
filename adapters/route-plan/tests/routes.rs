@@ -559,3 +559,42 @@ fn only_the_verified_agent_configuration_can_supply_pair_evidence() {
     i.inventory.pairs[0].evidence.push(agent("agent-b"));
     assert_eq!(basis(&i), EvidenceBasis::NoUsableMeasurement);
 }
+
+fn signed_out(now: u64) -> Snapshot {
+    let cache = CODEX.replace("\"as_of\"", "\"signed_out_at\":1780000059,\"as_of\"");
+    capture(now, &cache, CLAUDE)
+}
+
+#[test]
+fn signed_out_peer_after_published_cut_allows_remaining_rotation() {
+    let now = at();
+    let dir = tempfile::tempdir().unwrap();
+    let open = || Router::open(dir.path().join("store")).unwrap();
+    let mut i = input(now);
+    i.inventory.pools[0].ceiling = 2;
+    let both = capture(now, CODEX, CLAUDE);
+    assert!(matches!(
+        open().admit(&i, &both, REPORT).unwrap().0,
+        Admission::Deferred(_)
+    ));
+    i.inventory.pools[0].ceiling = 3;
+    i.inventory.pools[0].observed_at += 1;
+    i.task.request.id = "remaining".into();
+    let out = signed_out(now);
+    assert!(preview(&i, &out, REPORT).unwrap().deferral.is_none());
+    let result = open().admit(&i, &out, REPORT).unwrap().0;
+    let Admission::Created(a) = result else {
+        panic!("{result:?}")
+    };
+    assert_eq!(a.decision.as_ref().unwrap().offer.capacity.windows.len(), 2);
+    assert_eq!(
+        open().admit(&i, &out, REPORT).unwrap().0,
+        Admission::Existing(a)
+    );
+    i.task.request.id = "competing".into();
+    assert!(matches!(
+        open().admit(&i, &out, REPORT).unwrap().0,
+        Admission::Deferred(_)
+    ));
+    assert_eq!(open().unresolved().unwrap().len(), 1);
+}
