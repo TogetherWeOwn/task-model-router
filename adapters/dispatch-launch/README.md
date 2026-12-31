@@ -69,12 +69,19 @@ stops the check. The wrapper decides when each reading is due. Keep this
 directory across invocations, including failures. A new cache needs a reading
 after the recorded sign-in. An observation can supplement a missing date
 or effort list only under the [matching rules](../router-inventory/README.md).
-The status result confirms a read, never permission to start.
+The status result confirms a read, never permission to start. Inspect the
+inventory after the read. Even a one-second disagreement about a reset
+prevents combining those readings. Wait for fresh, matching observations.
+Keep the original reset and observation times intact.
 
 For automatic observation on new attempts, put the same approved project ID
 in a private `observe.enabled` file and use installed T3 inventory. Keep
 that opt-in separate from `t3.enabled`. A replay of an existing attempt
 does not request new status. Preview reads the existing metadata only.
+Automatic observation requires a fully active rotation. If a slot signs
+out, that optional probe stops before reading the separate cache. The
+ordinary inventory can use verified sign-out evidence without the probe
+when every remaining slot independently has complete, fresh evidence.
 
 ## Run and inspect
 
