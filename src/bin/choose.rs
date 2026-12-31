@@ -1,5 +1,5 @@
 use capacity::{Bucket, Status, Window};
-use reservations::{Ledger, Reservation};
+use reservations::{Ledger, Reservation, is_token};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
@@ -62,6 +62,9 @@ fn reserve(
 ) -> Result<String, Failure> {
     if assignment.len() > 255 {
         return Err("assignment ID exceeds 255 bytes".into());
+    }
+    if !is_token(assignment) {
+        return Err("assignment ID must be a nonempty v1 token".into());
     }
     let config = std::fs::read_to_string(path)?;
     let mut models = BTreeMap::new();

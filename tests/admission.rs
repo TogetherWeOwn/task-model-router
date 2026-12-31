@@ -539,7 +539,15 @@ third-party window hour {stamp} {reset} 1 0 0
     };
     let committed = path.join("ledger").join("ledger");
     let before = fs::read(&committed).unwrap();
-    for id in ["bad/id", "", "two words", "a\tb", "a\nb", "é", &"x".repeat(256)] {
+    for id in [
+        "bad/id",
+        "",
+        "two words",
+        "a\tb",
+        "a\nb",
+        "é",
+        &"x".repeat(256),
+    ] {
         for destination in ["id-boundary", "ledger"] {
             let rejected = reserve(destination, id);
             assert_eq!(rejected.status.code(), Some(1), "{id:?}: {rejected:?}");
