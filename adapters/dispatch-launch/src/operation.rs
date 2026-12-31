@@ -44,6 +44,8 @@ fn sqlite(path: PathBuf) -> Result<Connection> {
 }
 
 struct Inputs {
+    inventory_path: PathBuf,
+    inventory_bytes: Vec<u8>,
     plan: Input,
     usage: Snapshot,
     report: String,
@@ -86,23 +88,9 @@ impl Host {
         if task.request.session_id.is_some() || task.request.consumer != destination.consumer() {
             return Err("preserve existing session or destination");
         }
-        let file = match destination {
+        let inventory_path = self.root.join(match destination {
             Destination::T3 { project } => {
                 self.guard_overrides(project)?;
-                let settings: Value = read(self.root.join("t3.inventory.json"))?;
-                if settings == json!({"source":"installed"}) {
-                    let capture =
-                        router_inventory::refresh(&self.root.join("approved.json"), None)?;
-                    return Ok(Inputs {
-                        plan: Input {
-                            task,
-                            inventory: capture.inventory,
-                        },
-                        usage: capture.snapshot,
-                        report: capture.report,
-                        gaps: Some(capture.audit["gaps"].clone()),
-                    });
-                }
                 "t3.inventory.json"
             }
             Destination::Github {
@@ -110,10 +98,41 @@ impl Host {
                 ..
             } => "github.inventory.json",
             _ => return Err("no public assignment approval"),
-        };
-        let inventory: Inventory = read(self.root.join(file))?;
+        });
+        let inventory_bytes = fs::read(&inventory_path).map_err(|_| "missing inventory")?;
+        if matches!(destination, Destination::T3 { .. })
+            && serde_json::from_slice::<Value>(&inventory_bytes)
+                .is_ok_and(|v| v == json!({"source":"installed"}))
+        {
+            let capture = router_inventory::refresh(&self.root.join("approved.json"), None)?;
+            return Ok(Inputs {
+                inventory_path,
+                inventory_bytes,
+                plan: Input {
+                    task,
+                    inventory: capture.inventory,
+                },
+                usage: capture.snapshot,
+                report: capture.report,
+                gaps: Some(capture.audit["gaps"].clone()),
+            });
+        }
+        let inventory: Inventory =
+            serde_json::from_slice(&inventory_bytes).map_err(|_| "invalid inventory")?;
         let report = fs::read_to_string(self.root.join("report.json"))
             .map_err(|_| "benchmark evidence unavailable")?;
+        let usage = self.capture(inventory.max_capacity_age_seconds)?;
+        Ok(Inputs {
+            inventory_path,
+            inventory_bytes,
+            plan: Input { task, inventory },
+            usage,
+            report,
+            gaps: None,
+        })
+    }
+
+    fn capture(&self, age: u64) -> Result<Snapshot> {
         let key = self.root.join("identity.key");
         let meta = key
             .symlink_metadata()
@@ -125,15 +144,36 @@ impl Host {
             .ok()
             .and_then(|b| b.try_into().ok())
             .ok_or("identity key unavailable")?;
-        let usage = LocalPaths::from_env()
-            .and_then(|paths| collect(&paths, &key, inventory.max_capacity_age_seconds))
-            .map_err(|_| "usage capture unavailable")?;
-        Ok(Inputs {
-            plan: Input { task, inventory },
-            usage,
-            report,
-            gaps: None,
-        })
+        LocalPaths::from_env()
+            .and_then(|paths| collect(&paths, &key, age))
+            .map_err(|_| "usage capture unavailable")
+    }
+
+    fn verify_inputs(&self, inputs: &Inputs, target: &Target) -> Result<()> {
+        if inputs.gaps.is_some() {
+            router_inventory::verify_launch(
+                &self.root.join("approved.json"),
+                &inputs.usage,
+                &target.model,
+                &target.effort,
+            )?;
+        } else {
+            let next = self.capture(inputs.usage.max_age_seconds)?;
+            if next.capture_started_at_us < inputs.usage.captured_at_us
+                || !same_rotation(&inputs.usage, &next)
+            {
+                return Err("usage changed after reservation");
+            }
+        }
+        if fs::read(&inputs.inventory_path).map_err(|_| "inventory unavailable")?
+            != inputs.inventory_bytes
+            || fs::read_to_string(self.root.join("report.json"))
+                .map_err(|_| "report unavailable")?
+                != inputs.report
+        {
+            return Err("routing authority changed after reservation");
+        }
+        Ok(())
     }
 
     pub fn preview(&self, assignment: Assignment) -> Result<Value> {
@@ -154,36 +194,21 @@ impl Host {
             // Capture after acquiring the launcher lock. Another assignment
             // may have started while this client waited.
             let inputs = self.inputs(task, &destination)?;
-            gaps = inputs.gaps;
+            gaps = inputs.gaps.clone();
             let (admission, explanation) = router
                 .admit(&inputs.plan, &inputs.usage, &inputs.report)
                 .map_err(|_| "inspect reservation before retry")?;
             if !matches!(admission, Admission::Existing(_)) {
                 ranking = Some(explanation)
             }
-            if let Admission::Created(ref attempt) = admission
-                && gaps.is_some()
-            {
+            if let Admission::Created(ref attempt) = admission {
                 let target = &attempt
                     .decision
                     .as_ref()
                     .ok_or("missing decision")?
                     .offer
                     .target;
-                let check = || {
-                    if read::<Value>(self.root.join("t3.inventory.json"))?
-                        != json!({"source":"installed"})
-                    {
-                        return Err("inventory mode changed");
-                    }
-                    router_inventory::verify_launch(
-                        &self.root.join("approved.json"),
-                        &inputs.usage,
-                        &target.model,
-                        &target.effort,
-                    )
-                };
-                if let Err(e) = check() {
+                if let Err(e) = self.verify_inputs(&inputs, target) {
                     self.store
                         .reconcile(&request.id, n, Event::ConfirmedNoStart)
                         .map_err(|_| "reconcile no-start")?;
@@ -252,7 +277,7 @@ impl Host {
         let branch = format!("router/{label}");
         let mut query = db
             .prepare(
-                "SELECT t.thread_id, r.run_id, json_extract(m.payload_json,'$.text')
+                "SELECT t.thread_id, r.run_id, json_extract(m.payload_json,'$.text'), r.payload_json
             FROM orchestration_v2_projection_threads AS t
             JOIN orchestration_v2_projection_runs AS r ON t.thread_id=r.thread_id AND r.ordinal=1
             JOIN orchestration_v2_projection_messages AS m ON m.thread_id=t.thread_id
@@ -282,6 +307,11 @@ impl Host {
         let thread_id: String = found.get(0).map_err(|_| "missing thread")?;
         let first: String = found.get(1).map_err(|_| "missing run")?;
         let message: String = found.get(2).map_err(|_| "missing message")?;
+        let launch: String = found.get(3).map_err(|_| "missing launch options")?;
+        if target.provider == Provider::Codex && !default_tier(&launch) {
+            self.pause_locked("unconfirmed Codex service tier")?;
+            return Err("Codex service tier missing or changed");
+        }
         if matches.next().map_err(|_| "invalid thread")?.is_some()
             || brief_digest(&message) != claim.brief_sha256
         {
@@ -361,4 +391,32 @@ impl Host {
             .map_err(|_| "GitHub order unconfirmed or conflicting")?;
         Ok(json!({"proof":proof,"record":self.inspect(id)?}))
     }
+}
+
+fn default_tier(payload: &str) -> bool {
+    let Ok(data) = serde_json::from_str::<Value>(payload) else {
+        return false;
+    };
+    let Some(options) = data["modelSelection"]["options"].as_array() else {
+        return false;
+    };
+    let mut tiers = options.iter().filter(|o| o["id"] == "serviceTier");
+    tiers.next().is_some_and(|o| o["value"] == "default") && tiers.next().is_none()
+}
+
+fn same_rotation(first: &Snapshot, second: &Snapshot) -> bool {
+    let comparable = |s: &Snapshot| {
+        let mut states = s.statuses.clone();
+        for status in &mut states {
+            status.shared.limiting_delta_bps = None;
+            for family in status.model_families.values_mut() {
+                family.limiting_delta_bps = None;
+            }
+            for window in &mut status.windows {
+                window.delta_bps = None;
+            }
+        }
+        states
+    };
+    comparable(first) == comparable(second)
 }

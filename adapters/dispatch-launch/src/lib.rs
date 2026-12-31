@@ -477,6 +477,9 @@ impl Host {
                 return Err(e);
             }
         };
+        // The durable claim now owns this attempt. A stalled transport
+        // must not prevent a pause, inspection or recovery.
+        drop(_lock);
         let mut input = child.stdin.take().ok_or("missing input pipe")?;
         let (wrote, result) = std::thread::scope(|scope| {
             let write = scope.spawn(move || input.write_all(brief));

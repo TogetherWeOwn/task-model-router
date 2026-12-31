@@ -216,3 +216,15 @@ fn an_override_added_after_admission_stops_the_process() {
     assert!(!host.root.join("calls").exists());
     assert!(host.store.unresolved().unwrap().is_empty());
 }
+
+#[test]
+fn the_claim_fences_retries_without_holding_the_control_lock_during_launcher_io() {
+    let (_tmp, host, r, d, offer) = staging("echo '{\"threadId\":\"mcp:example\"}'");
+    let script = host.home.join(".local/bin/t3");
+    fs::write(&script,format!("#!/bin/sh\nset -eu\ncat >/dev/null\nflock -n '{}' true\necho '{{\"threadId\":\"mcp:example\"}}'\n",host.root.join("launcher.lock").display())).unwrap();
+    let result = host.dispatch(&r, 1, &d, b"job", || {
+        host.store.admit(&r, 1, &[offer]).map_err(|_| "admission")
+    });
+    assert!(matches!(result, Ok(ResultOfLaunch::Accepted(_))));
+    assert_eq!(host.store.unresolved().unwrap().len(), 1);
+}

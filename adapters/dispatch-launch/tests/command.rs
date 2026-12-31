@@ -8,6 +8,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[test]
 fn booked_settings_reach_the_process_and_only_a_matching_completed_run_releases_capacity() {
+    run_assignment(None);
+}
+
+#[test]
+fn quota_or_ceiling_cut_while_waiting_for_the_ledger_prevents_launch() {
+    run_assignment(Some("quota"));
+    run_assignment(Some("ceiling"));
+}
+
+fn run_assignment(cut: Option<&str>) {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();
     let root = home.join(".local/state/task-model-router");
@@ -95,7 +105,7 @@ printf '%s\n' '{"threadId":"mcp:thread","runId":"run:one"}'
         CREATE TABLE orchestration_v2_projection_runs(run_id,thread_id,ordinal,status,payload_json,provider_instance_id);
         CREATE TABLE orchestration_v2_projection_run_attempts(run_id,attempt_id,thread_id,status,provider_instance_id);
         CREATE TABLE orchestration_v2_projection_provider_turns(run_attempt_id,thread_id,status,started_at,completed_at,payload_json);").unwrap();
-    let call = |args: &[&str], ok: bool| {
+    let start = |args: &[&str]| {
         let mut child = Command::new(env!("CARGO_BIN_EXE_task-model-router"))
             .args(args)
             .current_dir(home)
@@ -116,7 +126,10 @@ printf '%s\n' '{"threadId":"mcp:thread","runId":"run:one"}'
             .unwrap()
             .write_all(b"private-input")
             .unwrap();
-        let out = child.wait_with_output().unwrap();
+        child
+    };
+    let call = |args: &[&str], ok: bool| {
+        let out = start(args).wait_with_output().unwrap();
         assert_eq!(
             out.status.success(),
             ok,
@@ -144,6 +157,44 @@ printf '%s\n' '{"threadId":"mcp:thread","runId":"run:one"}'
     call(&dispatch, false);
     fs::write(&settings, "{}").unwrap();
     assert!(!home.join("args").exists());
+    if let Some(kind) = cut {
+        let lock = fs::File::options()
+            .create(true)
+            .append(true)
+            .open(root.join("ledger/route.lock"))
+            .unwrap();
+        lock.lock().unwrap();
+        let mut pending = start(&dispatch);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let channel = format!("/proc/{}/wchan", pending.id());
+        while !fs::read_to_string(&channel).unwrap().contains("lock") {
+            assert!(pending.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let file = if kind == "quota" {
+            home.join("state/codex/b.json")
+        } else {
+            root.join("t3.inventory.json")
+        };
+        let mut changed: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        if kind == "quota" {
+            changed["windows"]["secondary"]["used"] = json!(1.0);
+        } else {
+            changed["pools"][0]["ceiling"] = json!(0);
+        }
+        let next = file.with_extension("next");
+        fs::write(&next, changed.to_string()).unwrap();
+        fs::rename(&next, &file).unwrap();
+        lock.unlock().unwrap();
+        let out = pending.wait_with_output().unwrap();
+        assert!(!out.status.success());
+        assert!(!home.join("args").exists());
+        assert_eq!(
+            call(&["inspect", "review-42"], true)["attempts"][0]["decision"]["observation"],
+            "confirmed_no_start"
+        );
+        return;
+    }
     let result = call(&dispatch, true);
     assert_eq!(result["status"], "accepted", "{result}");
     let target = &result["record"]["attempts"][0]["decision"]["target"];
@@ -160,7 +211,7 @@ printf '%s\n' '{"threadId":"mcp:thread","runId":"run:one"}'
     let resolve = ["reconcile-t3", "review-42", "1"];
     call(&resolve, false);
     db.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('run:one','mcp:thread',1,'completed',?,'codex-auto')",
-        [json!({"userMessageId":"user-1","modelSelection":{"instanceId":"codex-auto","model":"kite","options":[{"id":"reasoningEffort","value":"xhigh"}]}}).to_string()]).unwrap();
+        [json!({"userMessageId":"user-1","modelSelection":{"instanceId":"codex-auto","model":"kite","options":[{"id":"reasoningEffort","value":"xhigh"},{"id":"serviceTier","value":"default"}]}}).to_string()]).unwrap();
     db.execute_batch("INSERT INTO orchestration_v2_projection_run_attempts VALUES ('run:one','a','mcp:thread','completed','codex-auto')").unwrap();
     call(&resolve, false);
     db.execute("INSERT INTO orchestration_v2_projection_provider_turns VALUES ('a','mcp:thread','completed',1,2,?)",
@@ -182,6 +233,12 @@ printf '%s\n' '{"threadId":"mcp:thread","runId":"run:one"}'
     )
     .unwrap();
     call(&["inspect-github", "review-42", "1"], false);
+    for tier in ["priority", "unexpected"] {
+        db.execute("UPDATE orchestration_v2_projection_runs SET payload_json=json_set(payload_json,'$.modelSelection.options[1].value',?)",[tier]).unwrap();
+        call(&resolve, false);
+        assert!(call(&["inspect", "review-42"], true)["attempts"][0]["resolved_at"].is_null());
+    }
+    db.execute_batch("UPDATE orchestration_v2_projection_runs SET payload_json=json_set(payload_json,'$.modelSelection.options[1].value','default')").unwrap();
     let observed = call(&resolve, true);
     let receipt = root.join(format!("{}.json", branch.strip_prefix("router/").unwrap()));
     fs::rename(&receipt, receipt.with_extension("lost")).unwrap();
