@@ -28,7 +28,7 @@ fn cli_reads_the_active_roster_and_emits_only_the_versioned_contract() {
         root.join("config.toml"),
         r#"
 [api]
-ignored = "sensitive-api-field"
+management_key = "sensitive-api-field"
 [codex]
 default_account = false
 [claude]
@@ -93,4 +93,54 @@ cordon = true
         result.stderr,
         b"harness-usage: could not read local harness-switch metadata\n"
     );
+}
+
+#[test]
+fn cli_accepts_default_roster_with_whitespace_only_toml() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("key"), [91; 32]).unwrap();
+    fs::set_permissions(root.join("key"), fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mut reports = Vec::new();
+    for config in ["# defaults\n", "\t \n", ""] {
+        fs::write(root.join("config.toml"), config).unwrap();
+        let result = invoke(root);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+        reports.push(report["statuses"].clone());
+    }
+    assert_eq!(reports[0].as_array().unwrap().len(), 4);
+    assert!(reports.iter().all(|report| report == &reports[0]));
+}
+
+#[test]
+fn cli_rejects_configuration_the_wrapper_cannot_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("key"), [91; 32]).unwrap();
+    fs::set_permissions(root.join("key"), fs::Permissions::from_mode(0o600)).unwrap();
+
+    for config in [
+        "[codex]\nsticky_seconds = 'bad'\n",
+        "[codex]\nsticky_seconds = -1\n",
+        "[codex]\nnew_session_max_used = 1.01\n",
+        "[codex]\nstrategy = 'unknown'\n",
+        "[codex]\nunrecognized = true\n",
+        "[codex.accounts.default]\npriority = false\n",
+        "[api]\nmanagement_key_file = true\n",
+    ] {
+        fs::write(root.join("config.toml"), config).unwrap();
+        let result = invoke(root);
+        assert_eq!(result.status.code(), Some(1), "{config:?}");
+        assert!(result.stdout.is_empty());
+        assert_eq!(
+            result.stderr,
+            b"harness-usage: invalid harness-switch configuration\n"
+        );
+    }
 }

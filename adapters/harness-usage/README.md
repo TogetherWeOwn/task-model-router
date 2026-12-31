@@ -76,8 +76,11 @@ lower bound on the reading time within that active cycle. The adapter reports
 the exact or bounded value in `observed_no_earlier_than` and never substitutes
 a collection time, cache modification time, or account-level timestamp.
 The maximum age is inclusive at capture completion. The assessment rejects
-future readings, invalid cycle timing, and readings at or after reset. It
-also rejects readings predating a recorded sign-in. A legacy idle window
+future readings, invalid cycle timing, and readings at or after reset.
+After a sign-in or a possible account change, a window must establish that
+its reading came later. A partial update cannot revalidate untouched windows,
+and a whole-second stamp in the same second as sign-in gives no ordering.
+A legacy idle window
 lacks freshness evidence. A timestamped idle window with zero use can pass
 freshness. It has no reset and contributes no pace delta until it starts.
 

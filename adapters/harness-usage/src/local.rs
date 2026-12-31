@@ -4,7 +4,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::NaiveDate;
 use directories::ProjectDirs;
@@ -59,34 +60,59 @@ fn env_path(name: &str) -> Option<PathBuf> {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Config {
-    codex: Section,
-    claude: Section,
-    antigravity: Section,
-}
-
-impl Config {
-    fn section(&self, harness: Harness) -> &Section {
-        match harness {
-            Harness::Codex => &self.codex,
-            Harness::Claude => &self.claude,
-            Harness::Antigravity => &self.antigravity,
-        }
-    }
+    #[serde(rename = "api")]
+    _api: ApiSection,
+    #[serde(flatten)]
+    sections: BTreeMap<String, Section>,
 }
 
 #[derive(Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
+struct ApiSection {
+    #[serde(rename = "listen")]
+    _listen: Option<String>,
+    #[serde(rename = "management_key")]
+    _management_key: Option<String>,
+    #[serde(rename = "management_key_file")]
+    _management_key_file: Option<PathBuf>,
+    #[serde(rename = "ui_path")]
+    _ui_path: Option<PathBuf>,
+}
+
+// Match the wrapper's accepted config even for fields the roster does not use.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct Section {
     homes: Option<Vec<PathBuf>>,
     default_account: Option<bool>,
     accounts: BTreeMap<String, AccountOptions>,
+    sticky_seconds: Option<i64>,
+    new_session_max_used: Option<f64>,
+    #[serde(rename = "binary")]
+    _binary: Option<PathBuf>,
+    #[serde(rename = "strategy")]
+    _strategy: Option<Strategy>,
+    #[serde(rename = "storm_starts_per_minute")]
+    _storm_starts_per_minute: Option<u32>,
+    #[serde(rename = "prime_idle_windows")]
+    _prime_idle_windows: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Strategy {
+    DrainSoonest,
+    MostHeadroom,
+    FillFirst,
 }
 
 #[derive(Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 struct AccountOptions {
     cordon: bool,
     ends_at: Option<toml::value::Datetime>,
+    #[serde(rename = "priority")]
+    _priority: Option<i64>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -109,6 +135,25 @@ fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, Error> {
         Err(_) => return Err(Error::ReadFailed),
     };
     read_regular(file).map(Some)
+}
+
+fn read_saved_config(path: &Path) -> Result<Option<Vec<u8>>, Error> {
+    const SAVE: Duration = Duration::from_millis(500);
+    let deadline = Instant::now() + SAVE;
+    loop {
+        let contents = read_optional(path)?;
+        let changing = match &contents {
+            Some(contents) if contents.is_empty() => Some(path),
+            None => path.parent(),
+            _ => None,
+        };
+        let since_change =
+            changing.and_then(|path| fs::metadata(path).ok()?.modified().ok()?.elapsed().ok());
+        if since_change.is_none_or(|age| age >= SAVE) || Instant::now() >= deadline {
+            return Ok(contents);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn read_regular(file: File) -> Result<Vec<u8>, Error> {
@@ -139,17 +184,15 @@ fn end_timestamp(value: toml::value::Datetime) -> Result<i64, Error> {
     let date = value.date.ok_or(Error::InvalidConfig)?;
     let day = NaiveDate::from_ymd_opt(date.year.into(), date.month.into(), date.day.into())
         .ok_or(Error::InvalidConfig)?;
-    let (hour, minute, second) = value.time.map_or((0, 0, 0), |time| {
-        (time.hour.into(), time.minute.into(), time.second.into())
+    let midnight = day.and_time(chrono::NaiveTime::MIN).and_utc().timestamp();
+    let seconds = value.time.map_or(0, |time| {
+        i64::from(time.hour) * 3600 + i64::from(time.minute) * 60 + i64::from(time.second)
     });
-    let at = day
-        .and_hms_opt(hour, minute, second)
-        .ok_or(Error::InvalidConfig)?;
     let offset = match value.offset {
         Some(toml::value::Offset::Custom { minutes }) => i64::from(minutes) * 60,
         _ => 0,
     };
-    Ok(at.and_utc().timestamp() - offset)
+    Ok(midnight + seconds - offset)
 }
 
 fn named_home(home: &Path) -> Result<String, Error> {
@@ -162,8 +205,16 @@ fn named_home(home: &Path) -> Result<String, Error> {
 
 fn roster(paths: &LocalPaths, config: &Config) -> Result<Vec<RosterEntry>, Error> {
     let mut roster = Vec::new();
+    let defaults = Section::default();
     for harness in Harness::ALL {
-        let section = config.section(harness);
+        let section = config.sections.get(harness.name()).unwrap_or(&defaults);
+        if section.sticky_seconds.is_some_and(|seconds| seconds < 0)
+            || section
+                .new_session_max_used
+                .is_some_and(|usage| !(0.0..=1.0).contains(&usage))
+        {
+            return Err(Error::InvalidConfig);
+        }
         let mut homes = Vec::new();
         if let Some(explicit) = &section.homes {
             for home in explicit {
@@ -232,13 +283,10 @@ pub fn collect(
     max_age_seconds: u64,
 ) -> Result<Snapshot, Error> {
     let started_at_us = now_us()?;
-    let config_file = read_optional(&paths.config_file)?;
+    let config_file = read_saved_config(&paths.config_file)?;
     let config = match &config_file {
         Some(contents) => {
             let utf8 = std::str::from_utf8(contents).map_err(|_| Error::InvalidConfig)?;
-            if utf8.trim().is_empty() {
-                return Err(Error::InvalidConfig);
-            }
             toml::from_str(utf8).map_err(|_| Error::InvalidConfig)?
         }
         None => Config::default(),
