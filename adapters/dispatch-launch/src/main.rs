@@ -34,6 +34,7 @@ fn run() -> Result<(), &'static str> {
                 host.launch(assignment, &brief)?
             }
         }
+        [mode] if mode == "observe-codex" => host.observe_codex()?,
         [mode] if mode == "pause" => {
             host.pause()?;
             serde_json::json!({"status":"paused"})
@@ -47,7 +48,7 @@ fn run() -> Result<(), &'static str> {
         }
         _ => {
             return Err(
-                "usage: task-model-router preview ASSIGNMENT | dispatch ASSIGNMENT < brief | inspect ID | reconcile-t3 ID ATTEMPT | inspect-github ID ATTEMPT | pause",
+                "usage: task-model-router preview ASSIGNMENT | dispatch ASSIGNMENT < brief | inspect ID | reconcile-t3 ID ATTEMPT | inspect-github ID ATTEMPT | observe-codex | pause",
             );
         }
     };

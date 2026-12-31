@@ -508,5 +508,6 @@ impl Host {
 #[cfg(test)]
 mod tests;
 
+mod observer;
 mod operation;
 pub use operation::Assignment;
