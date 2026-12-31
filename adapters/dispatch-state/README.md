@@ -76,6 +76,23 @@ window history. Use these IDs when a family has no separate window.
 Publish availability for each family and apply account outages to all
 families. The inventory must map each model to its correct family.
 
+For `rotation.codex`, name every window with a stable 32-character
+lowercase hex slot prefix and a dot. Only after verifying the complete
+roster and explicit sign-out, call
+`Capacity::require_codex_sign_out(slot, cache_at, captured_at)` for that
+slot. Supply the cache and capture times in Unix seconds. Recheck
+`oldest_sign_out()` against the freshness limit before launch. The other
+slots must still supply real windows. Keep the same source and ceiling.
+
+The existing required-window list stores the reserved entry
+`@out/<slot>/<cache-seconds>/<capture-seconds>`. Each entry counts toward
+the 16 requirements. The store retains the latest sign-out alongside all
+previous window requirements and readings. A returning slot needs readings
+strictly after its last sign-out capture. Launches keep their original
+window applicability through reconciliation and restart. Older readers can
+inspect and reconcile these journals, but an older writer cannot satisfy
+the reserved requirement for new admissions. Do not mix writers.
+
 Set `ceiling` to the concurrent jobs allowed after external holds, including
 the jobs managed by this store. Exclude local reservations from external
 counts. Percent windows block at 10,000 basis points. Metered windows

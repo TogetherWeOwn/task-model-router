@@ -561,7 +561,7 @@ fn only_the_verified_agent_configuration_can_supply_pair_evidence() {
 }
 
 fn signed_out(now: u64) -> Snapshot {
-    let cache = CODEX.replace("\"as_of\"", "\"signed_out_at\":1780000059,\"as_of\"");
+    let cache = CODEX.replace("\"as_of\"", "\"signed_out_at\":1780000050,\"as_of\"");
     capture(now, &cache, CLAUDE)
 }
 
@@ -597,4 +597,150 @@ fn signed_out_peer_after_published_cut_allows_remaining_rotation() {
         Admission::Deferred(_)
     ));
     assert_eq!(open().unresolved().unwrap().len(), 1);
+}
+
+#[test]
+fn return_needs_every_window_after_latest_sign_out_even_on_restart() {
+    let now = at();
+    let dir = tempfile::tempdir().unwrap();
+    let open = || Router::open(dir.path().join("store")).unwrap();
+    let mut i = input(now);
+    let mut submit = |id: &str, stamp, sample: &Snapshot| {
+        i.task.request.id = id.into();
+        i.inventory.pools[0].observed_at = stamp;
+        open().admit(&i, sample, REPORT).unwrap().0
+    };
+    let out = signed_out(now);
+    assert!(matches!(submit("out", now, &out), Admission::Created(_)));
+    open().reconcile("out", 1, Event::ConfirmedNoStart).unwrap();
+    let later = signed_out(now + 2);
+    assert!(matches!(
+        submit("out", now + 2, &later),
+        Admission::Existing(_)
+    ));
+    let fresh = CODEX
+        .replace("1780000050", "1780000060")
+        .replace("1780000040", "1780000060");
+    let samples = [
+        capture(now + 1, &fresh, CLAUDE),
+        capture(now + 2, &fresh, CLAUDE),
+        capture(now + 3, &CODEX.replace("1780000050", "1780000060"), CLAUDE),
+    ];
+    for (n, sample) in samples.iter().enumerate() {
+        let Admission::Deferred(a) = submit(&format!("old-{n}"), now + 3, sample) else {
+            panic!()
+        };
+        assert_eq!(a.skipped, [Block::Rollback]);
+    }
+    let returned = capture(now + 4, &fresh, CLAUDE);
+    let Admission::Created(a) = submit("returned", now + 4, &returned) else {
+        panic!()
+    };
+    assert_eq!(a.decision.unwrap().offer.capacity.windows.len(), 4);
+    open()
+        .reconcile("returned", 1, Event::ConfirmedNoStart)
+        .unwrap();
+    assert!(matches!(
+        submit("delayed", now + 5, &later),
+        Admission::Deferred(_)
+    ));
+    assert!(matches!(
+        submit("current", now + 6, &returned),
+        Admission::Created(_)
+    ));
+}
+
+#[test]
+fn invalid_slot_or_incomplete_roster_is_never_an_exemption() {
+    let now = at();
+    let i = input(now);
+    for fault in 0..10 {
+        let mut sample = signed_out(now);
+        let index = sample
+            .statuses
+            .iter()
+            .position(|s| s.account_state == harness_usage::AccountState::SignedOut)
+            .unwrap();
+        let s = &mut sample.statuses[index];
+        match fault {
+            0 => s.cache_as_of_us = None,
+            1 => s.cache_as_of_us = Some((now - 301) * 1_000_000),
+            2 => s.cache_as_of_us = Some((now + 1) * 1_000_000),
+            3 => s.account_state = harness_usage::AccountState::MissingCache,
+            4 => s.account_id = "0".repeat(64),
+            5 => s.shared.state = harness_usage::AssessmentState::Ready,
+            6 => {
+                sample.statuses.remove(index);
+            }
+            7 => s.account_state = harness_usage::AccountState::Stale,
+            8 => s.windows[0].state = harness_usage::WindowState::Unverified,
+            _ => s.windows[0].state = harness_usage::WindowState::ClockSkew,
+        }
+        assert!(
+            preview(&i, &sample, REPORT).unwrap().deferral.is_some(),
+            "fault {fault}"
+        );
+    }
+}
+
+#[test]
+fn launch_deadline_includes_the_signed_out_cache() {
+    let now = at();
+    let dir = tempfile::tempdir().unwrap();
+    let router = Router::open(dir.path().join("store")).unwrap();
+    let cached = now - 150;
+    let cache = CODEX.replace("\"as_of\"", "\"signed_out_at\":1780000050,\"as_of\"");
+    let sample = capture(now, &dated(&cache, cached), CLAUDE);
+    let Admission::Created(a) = router.admit(&input(now), &sample, REPORT).unwrap().0 else {
+        panic!()
+    };
+    assert_eq!(
+        route_plan::launch_before(&a.decision.unwrap()),
+        UNIX_EPOCH + std::time::Duration::from_secs(cached + sample.max_age_seconds + 1)
+    );
+}
+
+#[test]
+fn single_slot_can_neither_launch_signed_out_nor_return_with_old_usage() {
+    let now = at();
+    let mut i = input(now);
+    let dir = tempfile::tempdir().unwrap();
+    let router = Router::open(dir.path().join("store")).unwrap();
+    let mut sample = signed_out(now);
+    let slot = sample
+        .statuses
+        .iter()
+        .find(|s| s.account_state == harness_usage::AccountState::SignedOut)
+        .unwrap()
+        .account_id
+        .clone();
+    let only_b = |s: &mut Snapshot| {
+        s.statuses
+            .retain(|a| a.pool != harness_usage::Pool::Codex || a.account_id == slot)
+    };
+    only_b(&mut sample);
+    i.inventory.pools[0].accounts = vec![slot.clone()];
+    assert!(matches!(
+        router.admit(&i, &sample, REPORT).unwrap().0,
+        Admission::Deferred(_)
+    ));
+    let mut active = capture(now + 1, CODEX, CLAUDE);
+    only_b(&mut active);
+    i.inventory.pools[0].observed_at += 1;
+    i.task.attempt = 2;
+    assert!(matches!(
+        router.admit(&i, &active, REPORT).unwrap().0,
+        Admission::Deferred(_)
+    ));
+    let refreshed = CODEX
+        .replace("1780000050", "1780000060")
+        .replace("1780000040", "1780000060");
+    let mut ready = capture(now + 2, &refreshed, CLAUDE);
+    only_b(&mut ready);
+    i.task.attempt = 3;
+    i.inventory.pools[0].observed_at += 1;
+    assert!(matches!(
+        router.admit(&i, &ready, REPORT).unwrap().0,
+        Admission::Created(_)
+    ));
 }

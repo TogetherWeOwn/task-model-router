@@ -101,6 +101,18 @@ pub(crate) fn project(
             .filter(|s| pool_of(s.pool) == pool)
             .collect();
         let roster_ok = accounts.len() == authority.accounts.len()
+            && accounts.iter().all(|s| {
+                s.account_id.len() == 64
+                    && s.account_id
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            })
+            && accounts
+                .iter()
+                .map(|s| &s.account_id[..32])
+                .collect::<BTreeSet<_>>()
+                .len()
+                == accounts.len()
             && authority
                 .accounts
                 .iter()
@@ -139,6 +151,7 @@ pub(crate) fn project(
                 for status in &accounts {
                     if pool == Pool::Codex && status.account_state == usage::AccountState::SignedOut
                     {
+                        view.add_sign_out(status, snapshot, now);
                         continue;
                     }
                     rotating = true;
@@ -150,7 +163,7 @@ pub(crate) fn project(
             } else {
                 view.issue = Some(Issue::RosterChanged);
             }
-            if view.capacity.windows.len() > 16 {
+            if view.capacity.required_windows.len() > 16 {
                 view.issue = Some(Issue::WindowLimit);
                 view.capacity.windows.clear();
                 view.capacity.required_windows.clear();
@@ -192,6 +205,39 @@ impl Projection {
                 required_windows: BTreeSet::new(),
             },
         }
+    }
+
+    fn add_sign_out(&mut self, status: &usage::PoolStatus, snapshot: &Snapshot, now: u64) {
+        let captured = snapshot.captured_at_us;
+        let cache_at = status
+            .cache_as_of_us
+            .filter(|&us| {
+                captured
+                    .checked_sub(us)
+                    .is_some_and(|age| age <= snapshot.max_age_seconds.saturating_mul(1_000_000))
+            })
+            .map(|us| us / 1_000_000);
+        let Some(cache_at) = cache_at.filter(|&at| at > 0 && now - at <= snapshot.max_age_seconds)
+        else {
+            self.issue = Some(Issue::AccountUnavailable);
+            return;
+        };
+        if status.shared.state != AssessmentState::AccountUnavailable
+            || status
+                .windows
+                .iter()
+                .any(|w| matches!(w.state, WindowState::ClockSkew | WindowState::Unverified))
+        {
+            self.issue = Some(Issue::AccountUnavailable);
+            return;
+        }
+        // The snapshot records the capture time, not the original sign-out
+        // time. Use this later boundary for every returning measurement.
+        self.capacity.require_codex_sign_out(
+            &status.account_id[..32],
+            cache_at,
+            captured / 1_000_000,
+        );
     }
 
     fn add_account(
