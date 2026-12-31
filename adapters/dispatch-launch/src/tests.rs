@@ -228,3 +228,41 @@ fn the_claim_fences_retries_without_holding_the_control_lock_during_launcher_io(
     assert!(matches!(result, Ok(ResultOfLaunch::Accepted(_))));
     assert_eq!(host.store.unresolved().unwrap().len(), 1);
 }
+
+#[test]
+fn status_refresh_observes_only_a_live_rotation_and_keeps_paths_separate() {
+    let (_tmp, host, _, _, _) = staging("exit 1");
+    let script = host.home.join(".local/bin/harness-switch");
+    let path = host.root.join("observations");
+    fs::create_dir(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    let report = serde_json::json!({"version":1,"clis":[{"cli":"codex","accounts":[{
+        "account":"a","home":"path","disabled":false,"disabled_since":null,
+        "rank":1,"signed_out_since":null,"blocked_until":null,
+        "options":{"cordon":false,"ends_at":null},
+        "windows":[{"used_percent":10.0,"rolled_over":false}]
+    }]}]});
+    let stub = |v: &Value| {
+        let log = host.root.join("calls");
+        fs::write(&script,format!("#!/bin/sh\nset -eu\n[ \"$*\" = 'status codex --json' ]\necho \"${{HARNESS_SWITCH_STATE_DIR:-standard}}\" >> '{}'\necho '{}'\n",log.display(),v)).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    stub(&report);
+    let status = host.observe_codex().unwrap();
+    assert_eq!(status["accounts"], 1);
+    let expected = format!("standard\n{}\nstandard\n", path.display());
+    assert_eq!(
+        fs::read_to_string(host.root.join("calls")).unwrap(),
+        expected
+    );
+    let mut held = report;
+    held["clis"][0]["accounts"][0]["disabled"] = Value::Bool(true);
+    stub(&held);
+    assert!(host.observe_codex().is_err());
+    host.pause().unwrap();
+    assert!(host.observe_codex().is_err());
+    assert_eq!(
+        fs::read_to_string(host.root.join("calls")).unwrap(),
+        expected + "standard\n"
+    );
+}

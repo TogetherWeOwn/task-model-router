@@ -193,6 +193,29 @@ impl Host {
         let result = self.dispatch(request, n, &destination, brief, || {
             // Capture after acquiring the launcher lock. Another assignment
             // may have started while this client waited.
+            if let Destination::T3 { project } = &destination
+                && self
+                    .root
+                    .join("observe.enabled")
+                    .try_exists()
+                    .map_err(|_| "unknown observation scope")?
+                && read::<Value>(self.root.join("t3.inventory.json"))?
+                    == json!({"source":"installed"})
+                && !self
+                    .store
+                    .inspect(&request.id)
+                    .map_err(|_| "cannot inspect store")?
+                    .is_some_and(|r| r.attempts.iter().any(|a| a.number == n))
+            {
+                if fs::read_to_string(self.root.join("observe.enabled"))
+                    .map_err(|_| "invalid observation scope")?
+                    .trim()
+                    != project
+                {
+                    return Err("unapproved observation scope");
+                }
+                self.observe_locked()?;
+            }
             let inputs = self.inputs(task, &destination)?;
             gaps = inputs.gaps.clone();
             let (admission, explanation) = router

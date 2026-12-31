@@ -51,6 +51,31 @@ from other binaries into its `ledger` subdirectory.
   Keep both absent through shadow verification. A separate `routing.hold`
   blocks both. An operator can scope the first release to one consumer.
 
+## Observe older Codex sessions
+
+A running wrapper from before per-window timestamps can still publish an
+undated window. Keep that session intact. On a private installation an
+operator can maintain a separate status cache using the installed program.
+
+```sh
+install -d -m 700 "$state/observations"
+"$state/releases/$version" observe-codex
+```
+
+The command checks the normal rotation before and after the supplemental
+read. Only the middle status subprocess receives the observation directory.
+No launch receives it. An account hold, unknown rotation or missing result
+stops the check. The wrapper decides when each reading is due. Keep this
+directory across invocations, including failures. A new cache needs a reading
+after the recorded sign-in. An observation can supplement a missing date
+or effort list only under the [matching rules](../router-inventory/README.md).
+The status result confirms a read, never permission to start.
+
+For automatic observation on new attempts, put the same approved project ID
+in a private `observe.enabled` file and use installed T3 inventory. Keep
+that opt-in separate from `t3.enabled`. A replay of an existing attempt
+does not request new status. Preview reads the existing metadata only.
+
 ## Run and inspect
 
 This example describes a fresh review with a model pin. Omit the pin for
@@ -87,7 +112,9 @@ router="$state/releases/$version"
 Preview checks the current inputs. Admission also checks existing holds and
 overlapping work under the shared lock. Treat the committed target in the
 record as authoritative. The ranking lists the eligible pairs and blockers.
-Only a newly created reservation can start a process. A repeated request can
+Both inventory modes recheck their authority after reservation. A cut
+before process creation records a confirmed no-start. Only a newly created
+reservation can start a process. A repeated request can
 return the original record. It cannot grant a second start.
 
 T3 launches go through the installed `t3 thread start` command.
@@ -144,7 +171,10 @@ For a mismatch, duplicate, overrun or uncertain release, pause routing.
 ```
 
 Pause persists a hold across restarts. A detected T3 selection mismatch also
-pauses routing. Switch the caller back to its previous entry point for new,
+pauses routing. Missing or conflicting Codex service tier evidence keeps
+the reservation unresolved. The launcher releases the control lock after
+spawning the process, so a stalled reply cannot prevent a pause.
+Switch the caller back to its previous entry point for new,
 unassigned work only. Continue to reconcile accepted and uncertain attempts.
 Keep the entire state directory and previous executable. Before any restart,
 check for unresolved work, a compatible journal, verified fresh sources and

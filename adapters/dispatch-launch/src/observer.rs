@@ -96,7 +96,7 @@ fn status(program: &Path, observations: Option<&Path>) -> Result<Roster> {
 }
 
 impl Host {
-    fn observe_locked(&self) -> Result<Value> {
+    pub(super) fn observe_locked(&self) -> Result<Value> {
         match self.root.join("routing.hold").symlink_metadata() {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             _ => return Err("routing paused"),
@@ -110,6 +110,12 @@ impl Host {
         }
         if std::env::var_os("HARNESS_SWITCH_STATE_DIR").is_some() {
             return Err("use the installed rotation for observation");
+        }
+        let codex = dir.join("codex");
+        match codex.symlink_metadata() {
+            Ok(m) if m.is_dir() && m.permissions().mode() & 0o077 == 0 => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err("unsafe observation cache"),
         }
         let wrapper = self.home.join(".local/bin/harness-switch");
         let before = status(&wrapper, None)?;
