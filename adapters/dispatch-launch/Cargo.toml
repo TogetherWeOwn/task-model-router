@@ -6,6 +6,7 @@ rust-version = "1.89"
 publish = false
 
 [dependencies]
+router-inventory = { path = "../router-inventory" }
 github-receipt = { path = "../github-receipt" }
 router-dispatch-state = { path = "../dispatch-state" }
 launch-proof = { path = "../launch-proof" }

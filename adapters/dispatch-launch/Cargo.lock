@@ -107,6 +107,7 @@ dependencies = [
  "launch-proof",
  "route-plan",
  "router-dispatch-state",
+ "router-inventory",
  "rusqlite",
  "serde",
  "serde_json",
@@ -381,6 +382,20 @@ dependencies = [
  "reservations",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "router-inventory"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "route-plan",
+ "router-ranking",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "toml",
 ]
 
 [[package]]

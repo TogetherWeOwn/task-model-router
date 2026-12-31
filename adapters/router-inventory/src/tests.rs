@@ -582,3 +582,28 @@ fn second_of_login_does_not_establish_monthly_freshness() {
     h.slot("b", &b);
     h.check("later", false, "preview");
 }
+
+#[test]
+fn recheck_preserves_quota_authority_across_elapsed_time_and_account_changes() {
+    let h = Host::new();
+    let before = h.sample(false).unwrap().snapshot;
+    let mut after = before.clone();
+    after.capture_started_at_us = before.captured_at_us + 1;
+    after.captured_at_us = after.capture_started_at_us;
+    let idx = after
+        .statuses
+        .iter()
+        .position(|s| s.pool == route_plan::harness_usage::Pool::Codex)
+        .unwrap();
+    after.statuses[idx].shared.limiting_delta_bps = Some(12);
+    after.statuses[idx].windows[0].delta_bps = Some(12);
+    crate::validate_rotation(&before, &after).unwrap();
+    let mut changed = after.clone();
+    changed.statuses[idx].windows[0].remaining_fraction = 0.0;
+    assert!(crate::validate_rotation(&before, &changed).is_err());
+    let mut changed = after.clone();
+    changed.statuses[idx].account_state = route_plan::harness_usage::AccountState::SignedOut;
+    assert!(crate::validate_rotation(&before, &changed).is_err());
+    after.statuses.remove(idx);
+    assert!(crate::validate_rotation(&before, &after).is_err());
+}

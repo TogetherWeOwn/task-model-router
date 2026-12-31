@@ -215,3 +215,68 @@ fn capture(
         root,
     })
 }
+
+/// Check the reserved pair immediately before starting the process. The
+/// caller holds the launch lock and the reservation is already in its journal.
+pub fn verify_launch(
+    approved: &Path,
+    reserved: &route_plan::Snapshot,
+    model: &str,
+    effort: &str,
+) -> Result<()> {
+    let home = std::env::home_dir()
+        .filter(|h| h.is_absolute())
+        .ok_or("missing home")?;
+    let paths = usage::LocalPaths::from_env().map_err(|_| "missing usage paths")?;
+    let root = home.join(".local/state/task-model-router");
+    let key: [u8; 32] = read(&root.join("identity.key"), true)?
+        .try_into()
+        .map_err(|_| "invalid key")?;
+    let approved =
+        serde_json::from_slice(&read(approved, true)?).map_err(|_| "invalid approved catalog")?;
+    let live = host::catalog(&home)?;
+    let report =
+        String::from_utf8(read(&root.join("report.json"), true)?).map_err(|_| "invalid report")?;
+    let (fresh, slots) = host::capture(&paths, &key)?;
+    validate_rotation(reserved, &fresh)?;
+    let (pairs, _) = catalog::bind(approved, live, &slots, &report, now()?)?;
+    if slots.values().any(|slot| !slot.gaps.is_empty())
+        || !pairs
+            .iter()
+            .any(|pair| pair["model"] == model && pair["effort"] == effort)
+        || host::remote(&paths.state_dir, now()?)? > 0
+        || local::observe(&home, local::resources(&home)?)?
+            .gap()
+            .is_some()
+    {
+        return Err("launch capacity or pair changed");
+    }
+    Ok(())
+}
+
+fn validate_rotation(before: &route_plan::Snapshot, after: &route_plan::Snapshot) -> Result<()> {
+    let rotation = |s: &route_plan::Snapshot| {
+        s.statuses
+            .iter()
+            .filter(|x| x.pool == Pool::Codex)
+            .cloned()
+            .map(|mut x| {
+                // The pace changes with wall time even when the reading is identical.
+                x.shared.limiting_delta_bps = None;
+                for family in x.model_families.values_mut() {
+                    family.limiting_delta_bps = None;
+                }
+                for window in &mut x.windows {
+                    window.delta_bps = None;
+                }
+                x
+            })
+            .collect::<Vec<_>>()
+    };
+    let a = rotation(before);
+    let b = rotation(after);
+    if a.is_empty() || a != b || before.captured_at_us > after.capture_started_at_us {
+        return Err("Codex usage changed after reservation");
+    }
+    Ok(())
+}

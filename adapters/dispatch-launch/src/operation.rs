@@ -43,6 +43,13 @@ fn sqlite(path: PathBuf) -> Result<Connection> {
     Ok(db)
 }
 
+struct Inputs {
+    plan: Input,
+    usage: Snapshot,
+    report: String,
+    gaps: Option<Value>,
+}
+
 impl Host {
     fn t3_dir(&self) -> PathBuf {
         self.home.join(".t3/userdata")
@@ -75,15 +82,27 @@ impl Host {
         Ok(())
     }
 
-    fn inputs(&self, a: Assignment) -> Result<(Destination, Input, Snapshot, String)> {
-        if a.task.request.session_id.is_some()
-            || a.task.request.consumer != a.destination.consumer()
-        {
+    fn inputs(&self, task: Task, destination: &Destination) -> Result<Inputs> {
+        if task.request.session_id.is_some() || task.request.consumer != destination.consumer() {
             return Err("preserve existing session or destination");
         }
-        let file = match &a.destination {
+        let file = match destination {
             Destination::T3 { project } => {
                 self.guard_overrides(project)?;
+                let settings: Value = read(self.root.join("t3.inventory.json"))?;
+                if settings == json!({"source":"installed"}) {
+                    let capture =
+                        router_inventory::refresh(&self.root.join("approved.json"), None)?;
+                    return Ok(Inputs {
+                        plan: Input {
+                            task,
+                            inventory: capture.inventory,
+                        },
+                        usage: capture.snapshot,
+                        report: capture.report,
+                        gaps: Some(capture.audit["gaps"].clone()),
+                    });
+                }
                 "t3.inventory.json"
             }
             Destination::Github {
@@ -109,36 +128,67 @@ impl Host {
         let usage = LocalPaths::from_env()
             .and_then(|paths| collect(&paths, &key, inventory.max_capacity_age_seconds))
             .map_err(|_| "usage capture unavailable")?;
-        Ok((
-            a.destination,
-            Input {
-                task: a.task,
-                inventory,
-            },
+        Ok(Inputs {
+            plan: Input { task, inventory },
             usage,
             report,
-        ))
+            gaps: None,
+        })
     }
 
     pub fn preview(&self, assignment: Assignment) -> Result<Value> {
-        let (_, input, usage, report) = self.inputs(assignment)?;
-        let plan =
-            route_plan::preview(&input, &usage, &report).map_err(|_| "invalid routing inputs")?;
-        Ok(json!({"status":"preview","ranking":plan}))
+        let inputs = self.inputs(assignment.task, &assignment.destination)?;
+        let plan = route_plan::preview(&inputs.plan, &inputs.usage, &inputs.report)
+            .map_err(|_| "invalid routing inputs")?;
+        Ok(json!({"status":"preview","ranking":plan,"gaps":inputs.gaps}))
     }
 
     pub fn launch(&self, assignment: Assignment, brief: &[u8]) -> Result<Value> {
-        let (dest, input, usage, report) = self.inputs(assignment)?;
+        let Assignment { task, destination } = assignment;
         let router = Router::open(self.ledger()).map_err(|_| "store unavailable")?;
-        let request = &input.task.request;
-        let n = input.task.attempt;
+        let request = &task.request.clone();
+        let n = task.attempt;
         let mut ranking = None;
-        let result = self.dispatch(request, n, &dest, brief, || {
+        let mut gaps = None;
+        let result = self.dispatch(request, n, &destination, brief, || {
+            // Capture after acquiring the launcher lock. Another assignment
+            // may have started while this client waited.
+            let inputs = self.inputs(task, &destination)?;
+            gaps = inputs.gaps;
             let (admission, explanation) = router
-                .admit(&input, &usage, &report)
+                .admit(&inputs.plan, &inputs.usage, &inputs.report)
                 .map_err(|_| "inspect reservation before retry")?;
             if !matches!(admission, Admission::Existing(_)) {
                 ranking = Some(explanation)
+            }
+            if let Admission::Created(ref attempt) = admission
+                && gaps.is_some()
+            {
+                let target = &attempt
+                    .decision
+                    .as_ref()
+                    .ok_or("missing decision")?
+                    .offer
+                    .target;
+                let check = || {
+                    if read::<Value>(self.root.join("t3.inventory.json"))?
+                        != json!({"source":"installed"})
+                    {
+                        return Err("inventory mode changed");
+                    }
+                    router_inventory::verify_launch(
+                        &self.root.join("approved.json"),
+                        &inputs.usage,
+                        &target.model,
+                        &target.effort,
+                    )
+                };
+                if let Err(e) = check() {
+                    self.store
+                        .reconcile(&request.id, n, Event::ConfirmedNoStart)
+                        .map_err(|_| "reconcile no-start")?;
+                    return Err(e);
+                }
             }
             Ok(admission)
         })?;
@@ -148,7 +198,7 @@ impl Host {
             ResultOfLaunch::Accepted(r) => ("accepted", Some(r)),
         };
         Ok(
-            json!({"status":status,"id":request.id,"attempt":n,"receipt":receipt,"ranking":ranking,"record":self.inspect(&request.id)?}),
+            json!({"status":status,"id":request.id,"attempt":n,"receipt":receipt,"ranking":ranking,"gaps":gaps,"record":self.inspect(&request.id)?}),
         )
     }
 
