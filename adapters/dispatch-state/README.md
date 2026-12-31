@@ -15,8 +15,10 @@ This library makes no network calls and does no ranking.
 2. Call `store.admit(&request, 1, &offers)` with eligible offers in rank
    order. The first matching offer with capacity wins. Only
    `Admission::Created(attempt)` permits the caller to launch once. Check
-   the deadline again immediately before launch. Correlate the run with
-   the assignment ID and attempt number. Stop by the deadline.
+   the lease deadline, status age, window ages and resets immediately
+   before launch. If a delay leaves the evidence invalid, do not launch.
+   Correlate the run with the assignment ID and attempt number. Stop
+   by the lease deadline.
 3. On a lost reply or error, repeat the same number or use
    `store.inspect(id)`. `Existing`, `Deferred`, inspection and recovery
    never authorize a launch. A decision without an observation means
@@ -56,16 +58,29 @@ a fallback or an identical request replay.
 
 Use Unix seconds for status and window times. Supply a trusted freshness
 limit, the complete required window list and all applicable observations.
-Each pool and source needs a consistent window set. Previously observed
-windows cannot disappear. Status and window times advance independently.
+Previously observed applicable windows cannot disappear. Status and
+window times advance independently.
 At equal timestamps the stricter limits apply. Keep usage cumulative until
 a new sample reaches the previous reset. Conflicting or older data can
 defer work until a later complete observation.
 
+For Claude, supply shared windows and the applicable family window.
+The names `seven_day_fable`, `seven_day_haiku`, `seven_day_opus` and
+`seven_day_sonnet` identify family windows. You can prefix each window name
+with an opaque slot ID and a dot. Keep that prefix stable across families.
+All other windows are shared. Use the same source ID across an account.
+For a single managed Claude rotation, the reserved IDs
+`rotation.claude.fable`, `rotation.claude.haiku`, `rotation.claude.opus`
+and `rotation.claude.sonnet` share one concurrency limit and shared
+window history. Use these IDs when a family has no separate window.
+Publish availability for each family and apply account outages to all
+families. The inventory must map each model to its correct family.
+
 Set `ceiling` to the concurrent jobs allowed after external holds, including
 the jobs managed by this store. Exclude local reservations from external
-counts. Percent windows block at 10,000 basis points. Metered windows limit
-jobs to the remaining unreserved units divided by units per assignment.
+counts. Percent windows block at 10,000 basis points. Metered windows
+subtract the original unit cost of each unresolved assignment that uses
+that window before checking the new assignment's cost.
 After a run stops, refresh metered counts in a later second before reuse.
 Percentages do not predict the cost of the next assignment.
 
