@@ -54,14 +54,134 @@ programs. A provider with missing evidence stays outside the release.
    make a retry possible. Retain the journal while any reservation, audit
    or recovery depends on it. This version has no automatic pruning.
 
+## Which new T3 assignments can use this release
+
+Use the launcher for a new, independent worktree from `origin/main` in
+the approved project. A direct `t3 thread start`, `t3_thread_launch`,
+`create_threads` or `delegate_task` call can still use its own options or
+defaults. Replace the eligible call with one `dispatch` and keep its
+assignment ID. Pass explicit choices as a pin. Defer an unavailable pin.
+Never start the same work through another entry point after a deferral
+or uncertain reply. Keep existing sessions, shared checkouts, other bases
+and requests requiring unsupported launch options on their original path.
+
+## Read a decision
+
+Set `router` to the exact installed executable and `id` to the original
+opaque assignment ID. The following view shows the requested settings
+alongside observed completion data without printing the thread identifier.
+Keep the output private.
+
+```sh
+record=$("$router" inspect "$id") && printf '%s\n' "$record" | jq -e '
+  .attempts[] |
+  .decision.observation as $event |
+  (if .decision == null then "deferred"
+   elif $event == null then "unconfirmed"
+   elif $event == "confirmed_no_start" then "confirmed_no_start"
+   elif $event.stopped then "stopped" else "started" end) as $state |
+  (if $state == "stopped" then $event.stopped else null end) as $stop |
+  {attempt, state: $state, decided_at, resolved_at, requested: .decision.target,
+   policy: .decision.policy_version, evidence: .decision.evidence_version,
+   reasons: .decision.reasons, mismatches: .decision.mismatches,
+   model: $stop.actual.model, effort: $stop.actual.effort,
+   outcome: $stop.outcome, usage: $stop.usage}'
+```
+
+Check the full record for a deferral, confirmed no-start or incomplete
+run. A null observed effort means it is unknown. A successful outcome
+records execution. Assess the work independently against its brief.
+
+## Recover a missing T3 receipt
+
+Keep the original assignment ID, claim, journal, receipts and hold. Use
+the exact installed version that accepted the assignment. Set `id` and
+`attempt` to the original values and inspect the same attempt before and
+after reconciliation.
+
+```sh
+(
+  "$router" inspect "$id" || exit $?
+  status=0
+  "$router" reconcile-t3 "$id" "$attempt" || status=$?
+  "$router" inspect "$id" || exit $?
+  exit "$status"
+)
+```
+
+A recovered `.verified` file identifies a thread and its first run.
+Reconciliation can still exit nonzero while completion evidence is
+missing. If the attempt has a reservation and `resolved_at` is null, keep
+it held even after expiry. Retry reconciliation on the same identity once
+evidence arrives. Escalate conflicting records to the operator and preserve
+the pause. For a resolved attempt check the recorded outcome separately.
+See [recovery and rollback](../adapters/dispatch-launch/README.md#reconcile-and-roll-back)
+for the identity checks and GitHub procedure.
+
+## After a completion
+
+An available slot alone is insufficient. Check that every applicable
+usage reading is newer than the whole second of the last relevant
+resolution. A timestamp equal to that second cannot establish ordering.
+Wait for the next genuine observation if any required window is older,
+undated or inconsistent. Preserve the journal and the original source
+timestamps across restarts.
+
+## Restore after a controlled rollback
+
+1. Stop new submissions and check queued work, both ledgers, previous
+   caller, release digests and all existing holds. Obtain independent
+   clearance and a separate operator decision for the exact scope.
+2. Keep every enable file absent. If the owner needs fresh Codex status
+   after a deliberate rollback pause, first verify ownership of that
+   exact pause and rule out intervening requests. Under exclusive
+   `launcher.lock` then `spawn.lock`, the owner may archive that pause
+   without replacing any prior record. Leave any other hold intact.
+3. Release both locks. Once observations are due, run
+   [the installed observer](../adapters/dispatch-launch/README.md#observe-older-codex-sessions).
+   It takes the launcher lock itself. Recheck that all opt-ins remain off
+   and no new hold has appeared.
+4. Under the same lock order, verify the approved inventory, overrides,
+   resource limits, complete roster, resets, usage and ordinary and pinned
+   previews. Repeat the checks against stable data newer than the final
+   stop. Require an intact journal and reservation ledger. On any failure
+   leave dispatch off. Restore only the approved scope, with the consumer
+   enable file last. Verify the files and both ledgers after publication.
+5. If interrupted, preserve intermediate records. A written proof can
+   precede enablement. If the final link might exist, treat dispatch as
+   active and pause before investigating. Check actual state before any
+   retry. Apply fresh admission checks to every subsequent assignment.
+
 ## Evaluation after live verification
 
-Keep [issue 5](https://github.com/TogetherWeOwn/task-model-router/issues/5)
-separate until the live release, launch traces and rollback have all passed
-independent verification. Then stratify historical assignments by class,
-capability and difficulty. Keep validation tasks separate from tuning.
-Use identical starting revisions, time budgets and held-out acceptance
-checks for each approved model and effort. Report acceptance, retries,
-duration and measured allowance per successful task. Track missing usage
-and uncertain outcomes separately. Review any policy change against the
-untouched validation set and preserve the prior policy for rollback.
+Wait for independent verification of live decisions, execution, outcomes and
+rollback before starting either study. Keep experimental results outside
+the production ranking path.
+
+### Offline classification
+
+[Issue 5](https://github.com/TogetherWeOwn/task-model-router/issues/5) covers
+an optional classifier on synthetic public examples. Use the existing Rust
+replay and a recorded distribution over allowed classes. Define expected
+classes and acceptable choices first. Keep a separate unseen set.
+Allow abstention. Preserve explicit classifications and continuations.
+Missing, stale, malformed, uncertain or conflicting advice must reproduce
+the baseline. Advice can reorder only eligible pairs. Test deliberately
+wrong advice, repeat the replay twice and check identical output. Report
+corrections, regressions, abstentions and constraint violations per case.
+Keep the experiment off by default. Synthetic outcomes establish behavior
+only. Do not send examples to providers or enable dispatch for this study.
+
+### Historical assignment outcomes
+
+Use a separate private, authorized sample with known acceptance checks.
+Stratify assignments by class, capability and difficulty. Keep related
+revisions together when splitting the tuning and validation sets.
+Compare the shipped policy and eligible alternatives on matching starting
+revisions and budgets. Preserve explicit selections and original holds.
+Mark absent counterfactual results as unknown. Compare task acceptance,
+retries, elapsed time and measured allowance per accepted task. Report
+missing usage, ambiguous outcomes and coverage by stratum. Do not infer
+an applied effort from launch options. Validate any candidate policy on
+the untouched set, require independent review and keep the shipped policy
+available for rollback.
