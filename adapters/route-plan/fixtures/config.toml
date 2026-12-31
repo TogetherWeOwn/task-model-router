@@ -1,0 +1,6 @@
+[codex]
+homes = ["/example/codex/a", "/example/codex/b"]
+[claude]
+homes = ["/example/claude/a"]
+[antigravity]
+default_account = false

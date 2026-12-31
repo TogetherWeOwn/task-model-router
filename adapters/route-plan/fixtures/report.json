@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "catalog_version": 1,
+  "input": {
+    "extract_version": "synthetic-1",
+    "mapping_version": "synthetic-map-1",
+    "sources": {
+      "page": {"endpoint": "models", "captured_at": 1780000000.25}
+    }
+  },
+  "records": [
+    {
+      "source": "page",
+      "record_id": "benchmark-a",
+      "candidate": {"model": "kite", "effort": "xhigh"},
+      "metrics": {
+        "/evaluations/artificial_analysis_engineering_index": {
+          "state": "measured", "unit": "index_points", "direction": "higher", "value": 82
+        }
+      }
+    }
+  ]
+}

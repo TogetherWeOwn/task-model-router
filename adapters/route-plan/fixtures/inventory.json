@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "consumer": "t3",
+  "max_capacity_age_seconds": 300,
+  "max_evidence_age_seconds": 31536000,
+  "mapping_version": "synthetic-map-1",
+  "pools": [
+    {
+      "pool": "codex",
+      "accounts": ["e6c6a76ff155516481504c408f7305f0a0c59016145938db9efd6f0d76f72c33", "b596d416499d743da4ca101b1d80c16f2b8eb94e91cd86e378336496f7af2226"],
+      "observed_at": 1780000060,
+      "ceiling": 3,
+      "external_in_flight": 1,
+      "external_reserved": 1,
+      "required_windows": ["secondary"],
+      "required_families": []
+    },
+    {
+      "pool": "claude",
+      "accounts": ["f2b0d7324ba73c9a7ff07cc35eeb0711a2e39643d707e8b0ee0090abc3eb22d4"],
+      "observed_at": 1780000060,
+      "ceiling": 1,
+      "external_in_flight": 0,
+      "external_reserved": 0,
+      "required_windows": [],
+      "required_families": ["opus"]
+    }
+  ],
+  "pairs": [
+    {
+      "pool": "codex", "model": "kite", "effort": "xhigh", "effort_order": 4,
+      "capabilities": ["tools", "vision"],
+      "evidence": [{"source": "page", "record_id": "benchmark-a"}]
+    },
+    {
+      "pool": "codex", "model": "kite", "effort": "high", "effort_order": 3,
+      "capabilities": ["tools"],
+      "evidence": [{"source": "agent", "record_id": "agent-a"}]
+    },
+    {
+      "pool": "claude", "family": "opus", "model": "atlas", "effort": "high", "effort_order": 3,
+      "capabilities": ["tools"], "evidence": []
+    },
+    {
+      "pool": "claude", "family": "sonnet", "model": "lumen", "effort": "high", "effort_order": 3,
+      "capabilities": ["tools"], "evidence": []
+    }
+  ]
+}
