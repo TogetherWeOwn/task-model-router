@@ -47,7 +47,11 @@ preparing it. A model's name or release slug can cover multiple efforts.
 Keep ambiguous variants unmapped until verified. A coding-agent observation
 also carries its agent setup and provider in the original row. Map
 single-model configurations whose setup applies to the target, with
-`is_router` explicitly false.
+`is_router` explicitly false. A linked variant and its referenced configuration
+are both unassigned when the relationship is present in any supplied page.
+A Default Fallback label, missing variant status, or effort mismatch also
+leaves the record unassigned. Supply all saved pages to preserve variant
+relationships across pages.
 
 ## Import response bodies on stdin
 
@@ -73,8 +77,10 @@ Source keys, versions, record IDs, model IDs, and efforts use
 `[A-Za-z0-9_.-]+`. Mapping keys `(kind, record_id)` must be unique and
 refer to supplied rows. The importer accepts at most 64 MiB total input
 and source responses nested up to 64 levels. It rejects duplicate JSON
-keys and duplicate row IDs within a source. Invalid input exits 1 with
-a diagnostic and empty stdout. Discard output on a write failure.
+keys and duplicate row IDs within a source. It validates metric object
+shapes, the documented Coding Agent Index range of 0 through 100, nonnegative
+word-error ratios, and calendar dates for Performance v3 buckets. Invalid
+input exits 1 with a diagnostic and empty stdout. Discard output on a write failure.
 
 ## Ranking interface
 

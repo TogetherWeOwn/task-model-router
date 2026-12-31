@@ -164,3 +164,92 @@ fn imports_cache_timestamp_and_media_without_guessing_dates_or_efforts() {
     assert_eq!(rows[2]["metrics"]["/fdb_score"]["state"], "null");
     assert_eq!(rows[3]["metrics"]["/aa_wer_index"]["direction"], "lower");
 }
+
+#[test]
+fn shared_coding_agent_results_remain_available_without_candidate_credit() {
+    for case in [
+        "fallback_label",
+        "fallback_name",
+        "variant",
+        "variant_parent",
+        "missing_variant",
+        "mismatched_effort",
+    ] {
+        let mut input: Value = serde_json::from_str(EXTRACT).unwrap();
+        let row = &mut input["sources"]["agent"]["response"]["data"][0];
+        match case {
+            "fallback_label" => row["model_label"] = json!("Kite (High, Default Fallback)"),
+            "fallback_name" => row["model"]["name"] = json!("Kite (High, default fallback)"),
+            "variant" => row["variant_of"] = json!("another-config"),
+            "variant_parent" => {
+                input["sources"]["second-agent-page"] = json!({
+                    "endpoint":"coding_agents", "captured_at":null,
+                    "response":{"data":[{"id":"variant-b","variant_of":"agent-a","coding_agent_index":50}]}
+                });
+            }
+            "missing_variant" => {
+                row.as_object_mut().unwrap().remove("variant_of");
+            }
+            "mismatched_effort" => row["model"]["effort"] = json!("low"),
+            _ => unreachable!(),
+        }
+        let output = report(&run(&input.to_string()));
+        assert_eq!(output["records"][0]["candidate"], Value::Null, "{case}");
+        assert_eq!(
+            output["records"][0]["metrics"]["/coding_agent_index"]["value"], 50,
+            "{case}"
+        );
+        assert_eq!(output["input"], input, "{case}");
+    }
+}
+
+#[test]
+fn rejects_malformed_metric_shapes_and_values() {
+    for value in ["100.00000000000000000001", "-1e-500"] {
+        let input = EXTRACT.replace(
+            "\"coding_agent_index\": 50",
+            &format!("\"coding_agent_index\": {}", value),
+        );
+        assert_rejected(&input);
+    }
+    let mut input: Value = serde_json::from_str(EXTRACT).unwrap();
+    input["sources"]["stt"] = json!({
+        "endpoint":"speech_to_text", "captured_at":null,
+        "response":{"data":[{"id":"stt","aa_wer_index":-0.1}]}
+    });
+    assert_rejected(&input.to_string());
+    input["sources"]["stt"]["response"]["data"][0]["aa_wer_index"] = json!(1.25);
+    assert_eq!(
+        report(&run(&input.to_string()))["records"][4]["metrics"]["/aa_wer_index"]["value"],
+        json!(1.25)
+    );
+    input["sources"]["page"]["response"]["data"][0]["pricing"] = json!(["1"]);
+    assert_rejected(&input.to_string());
+}
+
+#[test]
+fn accepts_calendar_dates_and_rejects_malformed_bucket_dates() {
+    for date in [
+        json!("2026-02-29"),
+        json!("2026-11-31"),
+        json!("2026-5-01"),
+        json!("2026-05-01T00:00:00Z"),
+        json!(20260501),
+    ] {
+        let mut input: Value = serde_json::from_str(EXTRACT).unwrap();
+        input["sources"]["page"]["response"]["data"][0]["performance_v3"]["bucket_date"] = date;
+        assert_rejected(&input.to_string());
+    }
+    let leap_day = EXTRACT.replace("2026-05-01", "2024-02-29");
+    assert_eq!(
+        report(&run(&leap_day))["records"][2]["performance_bucket_date"],
+        "2024-02-29"
+    );
+}
+
+fn assert_rejected(input: &str) {
+    let result = run(input);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(result.stdout.is_empty());
+    assert!(!result.stderr.is_empty());
+}

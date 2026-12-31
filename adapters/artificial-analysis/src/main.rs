@@ -168,6 +168,7 @@ fn import(input: &Input) -> Result<Output<'_>> {
 
     let mut records = Vec::new();
     let mut matched = BTreeSet::new();
+    let mut shared_agent_ids = BTreeSet::new();
     for (name, source) in &input.sources {
         if !token(name) {
             return Err("expected a source name token".into());
@@ -197,12 +198,22 @@ fn import(input: &Input) -> Result<Output<'_>> {
             if !ids.insert(id.to_owned()) {
                 return Err("duplicate record ID within a source".into());
             }
-            let candidate = mappings.get(&(kind, id)).copied();
+            let mut candidate = mappings.get(&(kind, id)).copied();
             if candidate.is_some() {
-                if kind == Kind::CodingAgent && row.get("is_router") != Some(&Value::Bool(false)) {
-                    return Err("coding agent mapping requires an explicit single-model row".into());
-                }
                 matched.insert((kind, id.to_owned()));
+            }
+            if kind == Kind::CodingAgent {
+                if let Some(parent) = row.get("variant_of").and_then(Value::as_str) {
+                    shared_agent_ids.insert(parent.to_owned());
+                }
+                if let Some(mapped) = candidate {
+                    if row.get("is_router") == Some(&Value::Bool(true)) {
+                        return Err("coding agent mapping requires a single-model row".into());
+                    }
+                    if !exact_agent_observation(&row, mapped) {
+                        candidate = None;
+                    }
+                }
             }
             let metrics = catalog::metrics(kind, &row)?;
             let mut uncovered = Vec::new();
@@ -212,10 +223,7 @@ fn import(input: &Input) -> Result<Output<'_>> {
                 record_id: id.into(),
                 pointer,
                 candidate,
-                performance_bucket_date: row
-                    .pointer("/performance_v3/bucket_date")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+                performance_bucket_date: performance_bucket_date(&row)?,
                 metrics,
                 numeric_fields_without_definition: uncovered,
             });
@@ -224,12 +232,61 @@ fn import(input: &Input) -> Result<Output<'_>> {
     if matched.len() != mappings.len() {
         return Err("mapping refers to a record absent from the extract".into());
     }
+    for record in &mut records {
+        if input.sources[record.source].endpoint.kind() == Kind::CodingAgent
+            && shared_agent_ids.contains(&record.record_id)
+        {
+            record.candidate = None;
+        }
+    }
     Ok(Output {
         schema_version: 1,
         catalog_version: 1,
         input,
         records,
     })
+}
+
+fn exact_agent_observation(row: &Value, candidate: &Candidate) -> bool {
+    row.get("is_router") == Some(&Value::Bool(false))
+        && row.get("variant_of") == Some(&Value::Null)
+        && row
+            .pointer("/model/slug")
+            .and_then(Value::as_str)
+            .is_some_and(token)
+        && row.pointer("/model/effort").and_then(Value::as_str) == Some(candidate.effort.as_str())
+        && ["/model_label", "/model/name"]
+            .into_iter()
+            .all(|path| match row.pointer(path) {
+                None | Some(Value::Null) => true,
+                Some(Value::String(label)) => {
+                    !label.to_ascii_lowercase().contains("default fallback")
+                }
+                Some(_) => false,
+            })
+}
+
+fn performance_bucket_date(row: &Value) -> Result<Option<String>> {
+    let date = match row.pointer("/performance_v3/bucket_date") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(date)) => date,
+        Some(_) => {
+            return Err("expected calendar date or null at /performance_v3/bucket_date".into());
+        }
+    };
+    let valid = date.len() == 10
+        && date.bytes().enumerate().all(|(index, byte)| {
+            if index == 4 || index == 7 {
+                byte == b'-'
+            } else {
+                byte.is_ascii_digit()
+            }
+        })
+        && chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok();
+    if !valid {
+        return Err("expected a YYYY-MM-DD calendar date at /performance_v3/bucket_date".into());
+    }
+    Ok(Some(date.clone()))
 }
 
 fn unique_fields<'de, D, V>(deserializer: D) -> std::result::Result<BTreeMap<String, V>, D::Error>

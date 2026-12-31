@@ -1,6 +1,6 @@
 use crate::{Kind, Metric, Result, State};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Number, Value};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Serialize)]
@@ -303,8 +303,11 @@ fn add(
     for family in families {
         for field in family.fields {
             let path = format!("{parent}{}/{field}", family.prefix);
-            let (value, state) = match row.pointer(&path) {
-                Some(Value::Number(number)) => (Some(number.clone()), State::Measured),
+            let (value, state) = match metric_value(row, &path)? {
+                Some(Value::Number(number)) => {
+                    validate_range(&path, family.unit, number)?;
+                    (Some(number.clone()), State::Measured)
+                }
                 Some(Value::Null) => (None, State::Null),
                 None => (None, State::Absent),
                 Some(_) => return Err(format!("expected numeric value or null at {path}")),
@@ -319,6 +322,55 @@ fn add(
                     weight_group: family.weight_group,
                 },
             );
+        }
+    }
+    Ok(())
+}
+
+fn metric_value<'a>(row: &'a Value, path: &str) -> Result<Option<&'a Value>> {
+    let mut value = row;
+    for key in path.trim_start_matches('/').split('/') {
+        match value {
+            Value::Null => return Ok(None),
+            Value::Object(object) => match object.get(key) {
+                Some(child) => value = child,
+                None => return Ok(None),
+            },
+            _ => return Err(format!("expected object or null in metric path {path}")),
+        }
+    }
+    Ok(Some(value))
+}
+
+fn validate_range(path: &str, unit: &str, number: &Number) -> Result<()> {
+    if path != "/coding_agent_index" && unit != "word_error_ratio" {
+        return Ok(());
+    }
+
+    let text = number.as_str();
+    let unsigned = text.strip_prefix('-').unwrap_or(text);
+    let (mantissa, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{whole}{fraction}");
+    let significant = digits.trim_start_matches('0');
+    if significant.is_empty() {
+        return Ok(());
+    }
+    if text.starts_with('-') {
+        return Err(format!("expected a nonnegative value at {path}"));
+    }
+    if path == "/coding_agent_index" {
+        let exponent = exponent.parse::<i64>().unwrap_or_else(|_| {
+            if exponent.starts_with('-') {
+                i64::MIN
+            } else {
+                i64::MAX
+            }
+        });
+        let places = (whole.len() as i64 - (digits.len() - significant.len()) as i64)
+            .saturating_add(exponent);
+        if places > 3 || (places == 3 && significant.trim_end_matches('0') != "1") {
+            return Err(format!("expected an index at most 100 at {path}"));
         }
     }
     Ok(())
