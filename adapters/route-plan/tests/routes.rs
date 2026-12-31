@@ -528,3 +528,34 @@ fn a_new_inventory_timestamp_cannot_refresh_an_old_roster_capture() {
     sample.capture_started_at_us -= 301_000_000;
     assert!(preview(&i, &sample, REPORT).unwrap().deferral.is_some());
 }
+
+#[test]
+fn only_the_verified_agent_configuration_can_supply_pair_evidence() {
+    let now = at();
+    let mut i = input(now);
+    i.task.request.task_class = "coding_agent".into();
+    let mut report: Value = serde_json::from_str(REPORT).unwrap();
+    report["input"]["sources"]["agent"] = json!({"endpoint":"coding_agents","captured_at":now-60});
+    let records = report["records"].as_array_mut().unwrap();
+    for (id, index) in [("agent-a", 65), ("agent-b", 5)] {
+        records.push(json!({"source":"agent","record_id":id,"candidate":{"model":"kite","effort":"xhigh"},"metrics":{"/coding_agent_index":{"state":"measured","unit":"index_points","direction":"higher","value":index}}}));
+    }
+    let report = report.to_string();
+    let basis = |i: &Input| {
+        preview(i, &capture(now, CODEX, CLAUDE), &report)
+            .unwrap()
+            .choices[0]
+            .basis
+            .as_ref()
+            .unwrap()
+            .quality
+    };
+    let agent = |id: &str| route_plan::EvidenceRef {
+        source: "agent".into(),
+        record_id: id.into(),
+    };
+    i.inventory.pairs[0].evidence = vec![agent("agent-a")];
+    assert_eq!(basis(&i), EvidenceBasis::Direct);
+    i.inventory.pairs[0].evidence.push(agent("agent-b"));
+    assert_eq!(basis(&i), EvidenceBasis::NoUsableMeasurement);
+}

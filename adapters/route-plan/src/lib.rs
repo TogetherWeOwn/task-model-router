@@ -290,17 +290,33 @@ fn build(
         {
             return Err(Error::InvalidInput);
         }
+        let links: BTreeSet<_> = row
+            .evidence
+            .iter()
+            .map(|r| (r.source.as_str(), r.record_id.as_str()))
+            .collect();
+        let for_agent = |(source, record): (&str, &str)| {
+            baseline.coding_agent_measurements(&row.model, &row.effort, source, record)
+        };
+        let mut agents = links
+            .iter()
+            .copied()
+            .map(for_agent)
+            .filter(|m| !m.is_empty());
+        let exact = match (agents.next(), agents.next()) {
+            (Some(one), None) => one,
+            _ => &[],
+        };
         let evidence = baseline
             .measurements(&row.model, &row.effort)
             .iter()
             .filter(|m| {
                 let p = &m.provenance;
-                p.mapping_version == inv.mapping_version
-                    && row
-                        .evidence
-                        .iter()
-                        .any(|link| link.source == p.source && link.record_id == p.record_id)
+                let id = (p.source.as_str(), p.record_id.as_str());
+                links.contains(&id) && for_agent(id).is_empty()
             })
+            .chain(exact)
+            .filter(|m| m.provenance.mapping_version == inv.mapping_version)
             .cloned()
             .collect();
         let availability = if view.issue.is_none() {
