@@ -484,9 +484,10 @@ fn account_state(
             if stamp > age.at_us || cache.updated_at > now || out > now {
                 return AccountState::Future;
             }
+            // The last usage check can precede the sign-out. Keep its
+            // original age as the deadline and never credit its allowance.
             if out == 0
-                || out > stamp / MICROS_PER_SECOND
-                || out > cache.updated_at
+                || cache.updated_at == 0
                 || cache.signed_in_at > Some(out)
                 || cache.unsure_since >= Some(stamp)
             {

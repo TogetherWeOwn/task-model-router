@@ -250,16 +250,26 @@ fn legacy_window_never_substitutes_for_a_verified_sign_out() {
     let h = Host::new();
     let (mut out, _) = h.legacy();
     out["signed_out_at"] = json!(h.at - 20);
+    out["as_of"] = json!((h.at - 30) * 1_000_000);
+    out["updated_at"] = json!(h.at - 30);
     h.slot("a", &out);
-    assert!(h.admitted());
+    let sample = h.sample(false).unwrap();
+    assert!(sample.audit["preview"]["deferral"].is_null());
+    let signed_out = sample
+        .snapshot
+        .statuses
+        .iter()
+        .find(|slot| slot.account_state == route_plan::harness_usage::AccountState::SignedOut)
+        .unwrap();
+    assert_eq!(signed_out.cache_as_of_us, out["as_of"].as_u64());
     for (field, value) in [
         ("signed_out_at", json!(0)),
         ("signed_out_at", json!(h.at + 60)),
         ("signed_out_at", json!(h.at - 1210)),
         ("as_of", Value::Null),
-        ("as_of", json!((h.at - 30) * 1_000_000)),
+        ("as_of", json!((h.at - 601) * 1_000_000)),
         ("unsure_since", json!(h.at * 1_000_000)),
-        ("updated_at", json!(h.at - 30)),
+        ("updated_at", json!(0)),
         ("updated_at", json!(h.at + 60)),
     ] {
         let mut bad = out.clone();
