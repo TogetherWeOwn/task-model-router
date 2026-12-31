@@ -908,3 +908,175 @@ fn metered_family_windows_charge_only_applicable_holds() {
     blocked(&store, "same", &a, Block::Full);
     create(&store, "two", &[b]);
 }
+
+fn with_meter(mut o: Offer, name: &str, limit: u64, cost: u64) -> Offer {
+    o.capacity.required_windows.push(name.into());
+    o.capacity.windows.push(Window {
+        name: name.into(),
+        observed_at: o.capacity.observed_at,
+        reset_at: o.capacity.observed_at + 3600,
+        usage: WindowUsage::Metered {
+            limit,
+            used: 0,
+            reserved: 0,
+            units_per_assignment: cost,
+        },
+    });
+    o
+}
+
+#[test]
+fn new_meter_blocks_uncertain_rotation_until_confirmed_no_start() {
+    let (dir, store) = fixture();
+    let mut base = offer(Pool::Claude);
+    base.capacity.ceiling = 2;
+    create(&store, "first", &[family(&base, "opus")]);
+    let second = with_meter(family(&base, "sonnet"), "slot.shared", 1, 1);
+    store.observe(&second.capacity).unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    blocked(&store, "second", &second, Block::Full);
+    store
+        .reconcile("first", 1, Event::ConfirmedNoStart)
+        .unwrap();
+    create(&store, "retry", &[second]);
+}
+
+#[test]
+fn new_meter_needs_a_later_sample_after_a_rotation_stops() {
+    let (dir, store) = fixture();
+    let mut base = offer(Pool::Claude);
+    base.capacity.ceiling = 2;
+    create(&store, "first", &[family(&base, "opus")]);
+    let actual = Actual {
+        run_id: "run".into(),
+        provider: Some(Provider::Claude),
+        model: Some("sample-opus".into()),
+        effort: None,
+    };
+    store
+        .reconcile("first", 1, Event::Started(actual.clone()))
+        .unwrap();
+    let mut second = with_meter(family(&base, "sonnet"), "slot.shared", 1, 1);
+    store.observe(&second.capacity).unwrap();
+    let stopped = store
+        .reconcile(
+            "first",
+            1,
+            Event::Stopped {
+                actual,
+                outcome: Outcome::Success,
+                usage: None,
+            },
+        )
+        .unwrap()
+        .resolved_at
+        .unwrap()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let store = Store::open(dir.path()).unwrap();
+    blocked(&store, "second", &second, Block::Stale);
+    second.capacity.windows.last_mut().unwrap().observed_at = stopped;
+    blocked(&store, "same-second", &second, Block::Stale);
+    let next = UNIX_EPOCH + Duration::from_secs(stopped + 1);
+    std::thread::sleep(next.duration_since(SystemTime::now()).unwrap_or_default());
+    second.capacity.windows.last_mut().unwrap().observed_at = now();
+    create(&store, "after-refresh", &[second]);
+}
+
+#[test]
+fn new_meter_does_not_estimate_a_pending_runs_cost_from_a_later_offer() {
+    for pool in [
+        Pool::Codex,
+        Pool::Claude,
+        Pool::AntigravityGemini,
+        Pool::AntigravityThirdParty,
+    ] {
+        let (_dir, store) = fixture();
+        let mut base = offer(pool);
+        base.capacity.ceiling = 3;
+        create(&store, "first", std::slice::from_ref(&base));
+        let next = with_meter(base.clone(), "extra", u64::MAX, 1);
+        blocked(&store, "second", &next, Block::Full);
+        let mut other = next.clone();
+        other.capacity.source_id = "unrelated".into();
+        create(&store, "independent", &[other]);
+        store
+            .reconcile(
+                "first",
+                1,
+                Event::Stopped {
+                    actual: Actual {
+                        run_id: "run".into(),
+                        provider: None,
+                        model: None,
+                        effort: None,
+                    },
+                    outcome: Outcome::Failure,
+                    usage: None,
+                },
+            )
+            .unwrap();
+        let later = with_meter(next, "another", 100, 1);
+        blocked(&store, "third", &later, Block::Stale);
+    }
+}
+
+#[test]
+fn new_meter_applies_only_to_the_matching_family_even_if_first_seen_after_stop() {
+    let (_dir, store) = fixture();
+    let mut base = offer(Pool::Claude);
+    base.capacity.ceiling = 3;
+    let mut opus = family(&base, "opus");
+    opus.capacity.windows.pop();
+    opus.capacity.required_windows.pop();
+    create(&store, "first", std::slice::from_ref(&opus));
+    let sonnet = with_meter(family(&base, "sonnet"), "other.seven_day_sonnet", 1, 1);
+    create(&store, "sibling", &[sonnet]);
+    let matching = with_meter(opus.clone(), "slot.seven_day_opus", 2, 1);
+    blocked(&store, "second", &matching, Block::Full);
+    store
+        .reconcile(
+            "first",
+            1,
+            Event::Stopped {
+                actual: Actual {
+                    run_id: "run".into(),
+                    provider: None,
+                    model: None,
+                    effort: None,
+                },
+                outcome: Outcome::Cancelled,
+                usage: None,
+            },
+        )
+        .unwrap();
+    let mut after = with_meter(matching, "other.seven_day_opus", 2, 1);
+    after.capacity.windows[2].observed_at = now();
+    blocked(&store, "third", &after, Block::Stale);
+}
+
+#[test]
+fn new_meter_first_published_after_stop_rejects_a_pre_stop_sample() {
+    let (_dir, store) = fixture();
+    let base = offer(Pool::Claude);
+    create(&store, "first", &[family(&base, "haiku")]);
+    store
+        .reconcile(
+            "first",
+            1,
+            Event::Stopped {
+                actual: Actual {
+                    run_id: "run".into(),
+                    provider: None,
+                    model: None,
+                    effort: None,
+                },
+                outcome: Outcome::Success,
+                usage: None,
+            },
+        )
+        .unwrap();
+    let next = with_meter(family(&base, "fable"), "shared", 1, 1);
+    blocked(&store, "second", &next, Block::Stale);
+}
