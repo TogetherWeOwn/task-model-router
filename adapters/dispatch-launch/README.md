@@ -179,8 +179,10 @@ For a mismatch, duplicate, overrun or uncertain release, pause routing.
 
 Pause persists a hold across restarts. A detected T3 selection mismatch also
 pauses routing. Missing or conflicting Codex service tier evidence keeps
-the reservation unresolved. The launcher releases the control lock after
-spawning the process, so a stalled reply cannot prevent a pause.
+the reservation unresolved. An operator pause serializes with the final scope
+check and process creation. It can stop a pending admission while an input
+read or journal operation is blocked. A stalled launch reply also leaves
+pause available. Already started work retains its reservation.
 Switch the caller back to its previous entry point for new,
 unassigned work only. Continue to reconcile accepted and uncertain attempts.
 Keep the entire state directory and previous executable. Before any restart,

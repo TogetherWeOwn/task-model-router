@@ -303,17 +303,24 @@ impl Host {
     }
 
     fn guard(&self) -> Result<File> {
+        self.lock("launcher.lock")
+    }
+
+    fn lock(&self, name: &str) -> Result<File> {
         let lock = File::options()
             .create(true)
             .append(true)
             .mode(0o600)
-            .open(self.root.join("launcher.lock"))
+            .open(self.root.join(name))
             .map_err(|_| "cannot open lock")?;
         lock.lock().map_err(|_| "cannot acquire lock")?;
         Ok(lock)
     }
 
     fn pause_locked(&self, reason: &str) -> Result<()> {
+        // Serialize only with the final decision to spawn. An operator
+        // must be able to pause while inventory or admission is blocked.
+        let _spawn = self.lock("spawn.lock")?;
         let mut file = match File::options()
             .write(true)
             .create_new(true)
@@ -331,7 +338,6 @@ impl Host {
     }
 
     pub fn pause(&self) -> Result<()> {
-        let _lock = self.guard()?;
         self.pause_locked("operator")
     }
 
@@ -454,6 +460,7 @@ impl Host {
             .map_err(|_| "launch claim not durable")?;
         let before_start = || {
             let spec = build(destination, &request.id, n, &decision.offer.target)?;
+            let _spawn = self.lock("spawn.lock")?;
             self.check(destination)?;
             if SystemTime::now() >= route_plan::launch_before(decision) {
                 return Err("reservation expired");

@@ -266,3 +266,28 @@ fn status_refresh_observes_only_a_live_rotation_and_keeps_paths_separate() {
         expected + "standard\n"
     );
 }
+
+#[test]
+fn operator_pause_interrupts_delayed_admission_before_spawn() {
+    let (_tmp, host, req, dest, offer) = staging("exit 1");
+    let (begin, wait) = std::sync::mpsc::channel();
+    let (done, pause) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let operator = Host::open(host.home.clone()).unwrap();
+        scope.spawn(move || {
+            wait.recv().unwrap();
+            let _ = done.send(operator.pause());
+        });
+        let result = host.dispatch(&req, 1, &dest, b"job", || {
+            begin.send(()).unwrap();
+            pause
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap()?;
+            host.store.admit(&req, 1, &[offer]).map_err(|_| "admission")
+        });
+        assert!(matches!(result, Err("routing paused")));
+    });
+    assert!(!host.root.join("calls").exists());
+    assert!(host.store.unresolved().unwrap().is_empty());
+    assert!(Host::open(host.home.clone()).unwrap().check(&dest).is_err());
+}
