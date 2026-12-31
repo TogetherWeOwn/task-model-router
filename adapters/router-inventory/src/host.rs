@@ -1,0 +1,406 @@
+use crate::{MAX_AGE, Result, WEEK, catalog::Live};
+use route_plan::{
+    Record,
+    harness_usage::{
+        self as usage, AccountState, AssessmentState, Harness, LocalPaths, Pool, Snapshot,
+    },
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub fn now() -> Result<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .map_err(|_| "invalid clock")
+}
+
+pub fn read(path: &Path, private: bool) -> Result<Vec<u8>> {
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| "input unavailable")?;
+    let meta = file.metadata().map_err(|_| "metadata unavailable")?;
+    if !meta.is_file() || private && meta.mode() & 0o077 != 0 {
+        return Err("unsafe input");
+    }
+    let mut bytes = Vec::new();
+    const MAX: u64 = 64 * 1024 * 1024;
+    file.take(MAX + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "read failed")?;
+    if bytes.len() as u64 > MAX {
+        return Err("oversized input");
+    }
+    Ok(bytes)
+}
+
+pub fn check_paths(root: &Path, output: &Path) -> Result<()> {
+    for path in [root, &root.join("ledger")] {
+        let meta = path
+            .symlink_metadata()
+            .map_err(|_| "missing installation")?;
+        if !meta.is_dir() || meta.mode() & 0o077 != 0 {
+            return Err("private installation required");
+        }
+    }
+    let parent = output
+        .parent()
+        .and_then(|p| p.canonicalize().ok())
+        .ok_or("need absolute output path")?;
+    if parent.starts_with(root.canonicalize().map_err(|_| "invalid installation")?) {
+        return Err("shadow must be outside installation");
+    }
+    Ok(())
+}
+
+// Store::unresolved can recover and write a journal. Hold the same directory
+// lock shared and inspect only the evidence needed to rule out overlapping work.
+pub fn clear(dir: &Path) -> Result<bool> {
+    #[derive(Deserialize)]
+    struct Journal {
+        records: BTreeMap<String, Record>,
+        pending: Value,
+    }
+    let path = dir.join("dispatch.json");
+    let ledger = dir
+        .join("reservations/ledger")
+        .try_exists()
+        .map_err(|_| "ledger unreadable")?;
+    if !path.try_exists().map_err(|_| "journal unavailable")? {
+        return Ok(!ledger);
+    }
+    let journal: Journal =
+        serde_json::from_slice(&read(&path, false)?).map_err(|_| "invalid journal")?;
+    Ok(journal.pending.is_null()
+        && journal.records.iter().all(|(id, r)| {
+            *id == r.request.id
+                && !r.attempts.is_empty()
+                && r.attempts
+                    .iter()
+                    .all(|a| a.decision.is_none() || ledger && a.resolved_at.is_some())
+        }))
+}
+
+fn query<T: DeserializeOwned>(cmd: &mut Command) -> Result<T> {
+    let out = cmd
+        .env_remove("T3_OFFICIAL_URL")
+        .env_remove("T3_OFFICIAL_TOKEN")
+        .env("no_proxy", "*")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()
+        .map_err(|_| "local T3 query failed")?;
+    if !out.status.success() {
+        return Err("local T3 observation unavailable");
+    }
+    serde_json::from_slice(&out.stdout).map_err(|_| "invalid T3 response")
+}
+
+pub fn catalog(home: &Path) -> Result<Live> {
+    let settings: Value =
+        serde_json::from_slice(&read(&home.join(".t3/userdata/settings.json"), false)?)
+            .map_err(|_| "invalid T3 provider settings")?;
+    let p = &settings["providerInstances"]["codex-auto"];
+    let binary = home.join(".local/bin/harness-switch-codex");
+    if p["enabled"] != true
+        || p["driver"] != "codex"
+        || p["config"]["binaryPath"].as_str() != binary.to_str()
+        || !p["config"]["customModels"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+        || binary.canonicalize().map_err(|_| "missing wrapper")?
+            != home
+                .join(".local/bin/harness-switch")
+                .canonicalize()
+                .map_err(|_| "missing wrapper")?
+    {
+        return Err("unverified Codex provider");
+    }
+    // Use the installed read-only T3 client. No login, re-probe, or provider request.
+    query(Command::new("/usr/bin/python3").args(["-I","-B","-c",
+        "import json,sys;sys.path.insert(0,sys.argv[1]);import t3_official;print(json.dumps(t3_official.call('orchestrator_capabilities',{'search':'gpt-6.'})))"])
+        .arg(home.join("ops/bin")))
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Local {
+    allowed: bool,
+    working: u64,
+    reserved: u64,
+    limit: u64,
+}
+impl Local {
+    pub fn room(&self) -> u64 {
+        if self.allowed {
+            self.limit
+                .saturating_sub(self.working)
+                .saturating_sub(self.reserved)
+        } else {
+            0
+        }
+    }
+}
+
+pub fn local(home: &Path) -> Result<Local> {
+    query(Command::new(home.join(".local/bin/t3-agent-pool")).arg("--local-status"))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Capacity {
+    accounts: Vec<String>,
+    pub observed_at: u64,
+    ceiling: u64,
+    pub external_in_flight: u64,
+    pub external_reserved: u64,
+}
+impl Capacity {
+    pub fn current(&self, accounts: &[&str], remote: u64, now: u64) -> bool {
+        now.checked_sub(self.observed_at)
+            .is_some_and(|age| age <= MAX_AGE)
+            && self.accounts.len() == accounts.len()
+            && accounts
+                .iter()
+                .all(|id| self.accounts.iter().any(|a| a == id))
+            && remote <= self.external_in_flight
+    }
+
+    pub fn capped(&self, room: u64) -> u64 {
+        // route-plan subtracts provider counts once. Cap its *free* units by local room.
+        self.ceiling.min(
+            self.external_in_flight
+                .saturating_add(self.external_reserved)
+                .saturating_add(room),
+        )
+    }
+}
+
+pub fn remote(state: &Path, at: u64) -> Result<u64> {
+    #[derive(Deserialize)]
+    struct Run {
+        run_id: String,
+        expires_at: u64,
+        ended_at: Value,
+    }
+    let dir = state.join("codex-sessions/runs");
+    let mut active = 0;
+    if !dir.try_exists().map_err(|_| "cannot inspect runs")? {
+        return Ok(0);
+    }
+    for entry in fs::read_dir(dir).map_err(|_| "cannot inspect runs")? {
+        let path = entry.map_err(|_| "invalid run entry")?.path();
+        if path.extension().is_none_or(|s| s != "json")
+            || path
+                .file_name()
+                .unwrap()
+                .as_encoded_bytes()
+                .starts_with(b".")
+        {
+            continue;
+        }
+        let run: Run =
+            serde_json::from_slice(&read(&path, false)?).map_err(|_| "invalid remote run")?;
+        if path.file_stem().and_then(|s| s.to_str()) != Some(&run.run_id)
+            || !(run.ended_at.is_null() || run.ended_at.as_u64().is_some_and(|end| end <= at))
+        {
+            return Err("inconsistent remote run");
+        }
+        if run.ended_at.is_null() && at < run.expires_at {
+            active += 1;
+        }
+    }
+    Ok(active)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Models {
+    known: Option<BTreeMap<String, String>>,
+    unlisted: bool,
+    ask_again_at: u64,
+    refused: BTreeMap<String, u64>,
+    codex_rows: Vec<Value>,
+}
+
+#[derive(Serialize)]
+pub struct Slot {
+    state: AccountState,
+    pub gaps: BTreeSet<&'static str>,
+    pub rotating: bool,
+    #[serde(skip)]
+    models: Models,
+    #[serde(skip)]
+    current: bool,
+}
+
+impl Slot {
+    pub fn exclusion(&self, model: &str, effort: &str) -> Option<&'static str> {
+        let models = &self.models;
+        if !self.rotating {
+            return None;
+        }
+        if models.refused.contains_key(model) {
+            return Some("refused_model");
+        }
+        let Some(known) = &models.known else {
+            return Some("unknown_models");
+        };
+        if !known.contains_key(model) {
+            return Some("missing_model");
+        }
+        if !self.current {
+            return Some("unverified_catalog");
+        }
+        let mut rows = models.codex_rows.iter().filter(|row| row["model"] == model);
+        let Some(row) = rows.next() else {
+            return Some("missing_effort_list");
+        };
+        if rows.next().is_some()
+            || row["hidden"] == true
+            || !row["supportedReasoningEfforts"]
+                .as_array()
+                .is_some_and(|items| {
+                    items.iter().any(|v| {
+                        v.as_str()
+                            .or_else(|| v["reasoningEffort"].as_str())
+                            .or_else(|| v["effort"].as_str())
+                            == Some(effort)
+                    })
+                })
+        {
+            return Some("unsupported_effort");
+        }
+        None
+    }
+}
+
+// Use the normalizer itself to match a cache filename to the configured opaque
+// identity. Neither directory order nor the order of the status array is stable.
+pub fn capture(paths: &LocalPaths, key: &[u8; 32]) -> Result<(Snapshot, BTreeMap<String, Slot>)> {
+    #[derive(Default, Deserialize)]
+    struct Config {
+        #[serde(default)]
+        codex: Codex,
+    }
+    #[derive(Default, Deserialize)]
+    struct Codex {
+        new_session_max_used: Option<f64>,
+    }
+    #[derive(Default, Deserialize)]
+    struct Metadata {
+        #[serde(default)]
+        models: Models,
+        signed_in_at: Option<u64>,
+    }
+    let config = read(&paths.config_file, false)?;
+    let rules: Config = toml::from_str(std::str::from_utf8(&config).map_err(|_| "invalid config")?)
+        .map_err(|_| "invalid config")?;
+    let threshold = rules.codex.new_session_max_used.unwrap_or(0.95);
+    let first = usage::collect(paths, key, MAX_AGE).map_err(|_| "usage capture failed")?;
+    let mut caches = BTreeMap::new();
+    let time = usage::CaptureTime {
+        started_at_us: first.capture_started_at_us,
+        finished_at_us: first.captured_at_us,
+    };
+    for entry in fs::read_dir(paths.state_dir.join("codex")).map_err(|_| "missing Codex state")? {
+        let path = entry.map_err(|_| "invalid cache entry")?.path();
+        if path.extension().is_none_or(|s| s != "json") {
+            continue;
+        }
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or("invalid slot")?;
+        let account = usage::AccountCapture {
+            harness: Harness::Codex,
+            name,
+            cordoned: false,
+            ends_at: None,
+            cache: None,
+        };
+        let identity = usage::normalize(&[account], time, MAX_AGE, key)
+            .map_err(|_| "invalid slot identity")?;
+        let id = &identity.statuses[0].account_id;
+        if first
+            .statuses
+            .iter()
+            .any(|s| s.pool == Pool::Codex && &s.account_id == id)
+        {
+            caches.insert(id.clone(), (path.clone(), read(&path, false)?));
+        }
+    }
+    let snapshot = usage::collect(paths, key, MAX_AGE).map_err(|_| "usage recapture failed")?;
+    if config != read(&paths.config_file, false)?
+        || first
+            .statuses
+            .iter()
+            .map(|s| &s.account_id)
+            .ne(snapshot.statuses.iter().map(|s| &s.account_id))
+    {
+        return Err("roster changed");
+    }
+    let at = snapshot.captured_at_us / 1_000_000;
+    let mut slots = BTreeMap::new();
+    for s in snapshot.statuses.iter().filter(|s| s.pool == Pool::Codex) {
+        let data: Metadata = match caches.get(&s.account_id) {
+            Some((path, bytes)) if read(path, false)? == *bytes => {
+                serde_json::from_slice(bytes).map_err(|_| "invalid slot metadata")?
+            }
+            None if s.account_state == AccountState::MissingCache => Metadata::default(),
+            _ => return Err("slot changed during capture"),
+        };
+        let rotating = !matches!(
+            s.account_state,
+            AccountState::SignedOut | AccountState::Disabled | AccountState::ProviderDisabled
+        );
+        let mut gaps = BTreeSet::new();
+        if !rotating {
+            gaps.insert("planner_requires_full_roster");
+        } else {
+            if s.shared.state != AssessmentState::Ready {
+                gaps.insert("account_or_window_unavailable");
+            }
+            if !s
+                .windows
+                .iter()
+                .any(|w| matches!(w.duration_seconds,Some(d) if d==WEEK || d==30*86400))
+            {
+                gaps.insert("missing_weekly_window");
+            }
+            if s.windows
+                .iter()
+                .any(|w| w.remaining_fraction <= 1.0 - threshold)
+            {
+                gaps.insert("new_session_limit");
+            }
+        }
+        // harness-switch #167 keeps a successful listing for one hour.
+        // A failed refresh can retain a previous list and set a new retry time.
+        let models = data.models;
+        let current = !models.unlisted
+            && models.ask_again_at > at + MAX_AGE
+            && models.ask_again_at <= at + 3600
+            && data
+                .signed_in_at
+                .is_none_or(|t| t < models.ask_again_at.saturating_sub(3600));
+        slots.insert(
+            s.account_id.clone(),
+            Slot {
+                state: s.account_state,
+                rotating,
+                gaps,
+                models,
+                current,
+            },
+        );
+    }
+    Ok((snapshot, slots))
+}
