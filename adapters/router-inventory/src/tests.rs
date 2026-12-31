@@ -1,8 +1,10 @@
+use crate::local::Resources;
+use route_plan::harness_usage::LocalPaths;
 use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
-use std::process::{Command, Output};
+const GIB: u64 = 1 << 30;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 
@@ -21,6 +23,7 @@ struct Host {
     at: u64,
     cache: Value,
     authority: Value,
+    resources: Resources,
 }
 impl Host {
     fn new() -> Self {
@@ -53,7 +56,7 @@ impl Host {
         );
         let bin = base.join(".local/bin");
         save(&bin.join("harness-switch"), "exit 88", 0o600);
-        save(&bin.join("new-work"), "#!/bin/sh\nexit 99", 0o700);
+
         let wrapper = bin.join("harness-switch-codex");
         symlink("harness-switch", &wrapper).unwrap();
         let provider = json!({"driver":"codex","enabled":true,
@@ -63,14 +66,11 @@ impl Host {
             json!({"providerInstances":{"codex-auto":provider}}).to_string(),
             0o600,
         );
-        save(
-            &bin.join("t3-agent-pool"),
-            r#"#!/bin/sh
-[ "$*" = "--local-status" ] || exit 99
-echo '{"allowed":true,"limit":8,"working":5,"reserved":1,"watching":6}'
-"#,
-            0o700,
-        );
+        let t3 = base.join(".t3/userdata");
+        fs::create_dir(t3.join("pending-worktree-setup")).unwrap();
+        rusqlite::Connection::open(t3.join("statev2.sqlite")).unwrap()
+            .execute_batch("CREATE TABLE orchestration_v2_projection_provider_turns(status TEXT);
+            INSERT INTO orchestration_v2_projection_provider_turns VALUES ('running'),('completed');").unwrap();
         let live = json!({"providers":[{"driverKind":"codex","providerInstanceId":"codex-auto","canRunChildTask":true,
             "models":[{"id":SOL,"options":[{"id":"reasoningEffort","values":["low","medium","high"]},{"id":"serviceTier","values":["default","priority"]}]}]}]});
         save(
@@ -93,6 +93,13 @@ echo '{"allowed":true,"limit":8,"working":5,"reserved":1,"watching":6}'
             at,
             cache,
             authority,
+            resources: Resources {
+                home_free: 170 * GIB,
+                memory_available: 8 * GIB,
+                t3_headroom: 4 * GIB,
+                cpus: 4,
+                load: 2.0,
+            },
         };
         h.slot("b", &h.cache);
         h.slot("a", &h.cache);
@@ -107,26 +114,36 @@ echo '{"allowed":true,"limit":8,"working":5,"reserved":1,"watching":6}'
         );
     }
 
-    fn run(&self, out: &str, capacity: bool) -> Output {
+    fn sample(&self, capacity: bool) -> crate::Result<crate::Refresh> {
         let base = self.home.path();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_router-inventory"));
-        cmd.env_clear()
-            .env("HOME", base)
-            .arg("refresh")
-            .arg(base.join("approved"))
-            .arg(base.join(out));
+        let authority = base.join("counts");
         if capacity {
-            save(&base.join("counts"), self.authority.to_string(), 0o600);
-            cmd.arg(base.join("counts"));
+            save(&authority, self.authority.to_string(), 0o600);
         }
-        cmd.output().unwrap()
+        let paths = LocalPaths {
+            config_file: base.join(".config/harness-switch/config.toml"),
+            data_dir: base.join("data"),
+            state_dir: base.join(STATE),
+            codex_home: base.join("codex"),
+            claude_home: base.join("claude"),
+            antigravity_home: base.join("other"),
+        };
+        crate::capture(
+            base,
+            &paths,
+            &base.join("approved"),
+            capacity.then_some(authority.as_path()),
+            |_| Ok(self.resources),
+        )
     }
 
     fn check(&self, out: &str, capacity: bool, status: &str) -> (Value, Value) {
-        let result = self.run(out, capacity);
-        assert!(result.status.success(), "{result:?}");
-        let summary: Value = serde_json::from_slice(&result.stdout).unwrap();
-        assert_eq!(summary["status"], status);
+        let result = self.sample(capacity).unwrap();
+        result.write_shadow(&self.home.path().join(out)).unwrap();
+        assert_eq!(
+            result.audit["preview"]["deferral"].is_null(),
+            status == "preview"
+        );
         let dir = self.home.path().join(out);
         assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
         let load = |name: &str| -> Value {
@@ -144,7 +161,7 @@ fn keeps_exact_evidence_order_and_independent_caps() {
     h.slot("orphan", &json!({"invalid":true}));
     let (inv, audit) = h.check("first", true, "preview");
     let pool = &inv["pools"][0];
-    assert_eq!(pool["ceiling"], 5);
+    assert_eq!(pool["ceiling"], 4);
     assert_eq!(pool["external_in_flight"], 2);
     assert_eq!(pool["external_reserved"], 1);
     assert_eq!(pool["observed_at"], h.at - 25);
@@ -155,11 +172,21 @@ fn keeps_exact_evidence_order_and_independent_caps() {
     );
     assert_eq!(inv["pairs"][1]["effort_order"], 2);
     assert_eq!(audit["catalog"]["serviceTier"], "default");
-    assert!(!h.run("first", true).status.success());
-    assert!(!h.run(&format!("{ROOT}/shadow"), true).status.success());
+    assert!(
+        h.sample(true)
+            .unwrap()
+            .write_shadow(&h.home.path().join("first"))
+            .is_err()
+    );
+    assert!(
+        h.sample(true)
+            .unwrap()
+            .write_shadow(&h.home.path().join(ROOT).join("shadow"))
+            .is_err()
+    );
     assert!(!h.home.path().join(ROOT).join("shadow").exists());
-    let (cut, _) = h.check("second", false, "deferred");
-    assert_eq!(cut["pools"][0]["ceiling"], 0);
+    let (single, _) = h.check("second", false, "preview");
+    assert_eq!(single["pools"][0]["ceiling"], 1);
 }
 
 #[test]
@@ -200,12 +227,13 @@ fn signed_out_slot_stays_in_roster_and_cannot_mask_stale_active_usage() {
     b["models"]["known"] = json!({});
     b["signed_out_at"] = json!(h.at - 123);
     h.slot("b", &b);
-    let (inv, audit) = h.check("closed", true, "deferred");
+    let sample = h.sample(true).unwrap();
+    let (inv, audit) = (sample.json, sample.audit);
     assert_eq!(inv["pools"][0]["accounts"].as_array().unwrap().len(), 2);
     assert_eq!(audit["catalog"]["pairs"][0]["excluded_slots"], json!({}));
     assert_eq!(audit["catalog"]["pairs"][0]["verified_on_rotation"], true);
-    assert_eq!(inv["pairs"], json!([]));
-    assert_eq!(inv["pools"][0]["ceiling"], 0);
+    assert_eq!(inv["pairs"].as_array().unwrap().len(), 2);
+    assert_eq!(inv["pools"][0]["ceiling"], 4);
     let mut a = h.cache.clone();
     a["windows"]["primary"]["observed_at"] = json!(h.at - 900);
     h.slot("a", &a);
@@ -259,7 +287,10 @@ fn binds_authority_to_roster_and_counts_live_remote_runs_once() {
             0o600,
         );
     }
-    let (_, audit) = h.check("known", true, "preview");
+    let (inv, audit) = h.check("known", true, "deferred");
+    assert_eq!(inv["pools"][0]["external_in_flight"], 2);
+    let (single, _) = h.check("no-operator", false, "deferred");
+    assert_eq!(single["pools"][0]["external_in_flight"], 1);
     assert_eq!(audit["active_remote_runs"], 1);
     h.authority["external_in_flight"] = json!(0);
     h.check("undercount", true, "deferred");
@@ -352,7 +383,7 @@ fn rejects_stale_capacity_and_missing_standard_tier() {
 }
 
 #[test]
-fn local_veto_and_account_threshold_can_only_reduce_room() {
+fn new_session_threshold_can_only_reduce_room() {
     let h = Host::new();
     let mut a = h.cache.clone();
     a["windows"]["primary"]["used"] = json!(0.95);
@@ -364,32 +395,66 @@ fn local_veto_and_account_threshold_can_only_reduce_room() {
             .unwrap()
             .contains(&json!("new_session_limit"))
     );
-    h.slot("a", &h.cache);
-    save(
-        &h.home.path().join(".local/bin/t3-agent-pool"),
-        r#"#!/bin/sh
-echo '{"allowed":false,"limit":8,"working":1,"reserved":0}'
-"#,
-        0o700,
-    );
-    let (inv, _) = h.check("veto", true, "deferred");
-    assert_eq!(inv["pools"][0]["ceiling"], 0);
 }
 
 #[test]
-fn missing_host_controls_publish_only_a_cut() {
-    let h = Host::new();
-    let bin = h.home.path().join(".local/bin");
-    for (name, gap) in [
-        ("new-work", "new_work_unavailable"),
-        ("t3-agent-pool", "local_status_unavailable"),
+fn direct_resources_enforce_home_floor_load_and_memory() {
+    let mut h = Host::new();
+    h.check("at-limit", false, "preview");
+    let ready = h.resources;
+    for (name, resources) in [
+        (
+            "one-byte-short",
+            Resources {
+                home_free: 170 * GIB - 1,
+                ..ready
+            },
+        ),
+        (
+            "host-low",
+            Resources {
+                memory_available: 8 * GIB - 1,
+                ..ready
+            },
+        ),
+        (
+            "slice-low",
+            Resources {
+                t3_headroom: 4 * GIB - 1,
+                ..ready
+            },
+        ),
+        ("busy", Resources { load: 4., ..ready }),
+        (
+            "turn-limit",
+            Resources {
+                load: 0.,
+                cpus: 1,
+                ..ready
+            },
+        ),
     ] {
-        fs::rename(bin.join(name), bin.join("held")).unwrap();
-        let (inv, audit) = h.check(name, true, "deferred");
-        assert!(audit["gaps"].as_array().unwrap().contains(&json!(gap)));
+        h.resources = resources;
+        let (inv, _) = h.check(name, true, "deferred");
         assert_eq!(inv["pools"][0]["ceiling"], 0);
-        fs::rename(bin.join("held"), bin.join(name)).unwrap();
     }
+}
+
+#[test]
+fn setup_or_unknown_turns_block_a_new_place() {
+    let h = Host::new();
+    let dir = h.home.path().join(".t3/userdata");
+    let setup = dir.join("pending-worktree-setup");
+    let (_, audit) = h.check("idle", false, "preview");
+    assert_eq!(audit["local"]["running_turns"], 1);
+    save(&setup.join("marker"), "", 0o600);
+    let (_, audit) = h.check("setup", false, "deferred");
+    assert_eq!(audit["gaps"], json!(["pending_worktree_setup"]));
+    fs::rename(setup.join("marker"), dir.join("done")).unwrap();
+    fs::rename(dir.join("statev2.sqlite"), dir.join("held")).unwrap();
+    let (_, audit) = h.check("unknown", false, "deferred");
+    assert_eq!(audit["gaps"], json!(["local_status_unavailable"]));
+    assert!(!dir.join("statev2.sqlite").exists());
 }
 
 #[test]
@@ -411,7 +476,8 @@ fn returning_slot_must_prove_support_again_even_with_a_new_account_reading() {
     let mut slot = h.cache.clone();
     slot["signed_out_at"] = json!(h.at - 100);
     h.slot("b", &slot);
-    let (before, old) = h.check("signed-out", true, "deferred");
+    let sample = h.sample(true).unwrap();
+    let (before, old) = (sample.json, sample.audit);
     assert_eq!(old["rotating_slots"], 1);
     slot["signed_out_at"] = Value::Null;
     slot["signed_in_at"] = json!(h.at - 60);
@@ -424,4 +490,95 @@ fn returning_slot_must_prove_support_again_even_with_a_new_account_reading() {
     );
     assert_eq!(live["catalog"]["pairs"][0]["verified_on_rotation"], false);
     assert_eq!(after["pairs"], json!([]));
+}
+
+fn lacks(h: &Host) -> Value {
+    let mut slot = h.cache.clone();
+    slot["models"]["known"] = json!({"different":"Different"});
+    slot["models"]["codex_rows"] = json!([{"id":"different","model":"different"}]);
+    slot["windows"]["primary"]["minutes"] = json!(43200);
+    slot
+}
+
+#[test]
+fn known_lacking_slot_keeps_its_monthly_usage_and_requires_a_positive_match() {
+    let h = Host::new();
+    let mut b = lacks(&h);
+    h.slot("b", &b);
+    let (inv, audit) = h.check("supported", false, "preview");
+    assert_eq!(inv["pools"][0]["accounts"].as_array().unwrap().len(), 2);
+    assert_eq!(audit["catalog"]["pairs"][0]["supporting_slots"], 1);
+    assert_eq!(audit["rotating_slots"], 2);
+    h.slot("a", &b);
+    let (empty, _) = h.check("no-match", false, "deferred");
+    assert_eq!(empty["pairs"], json!([]));
+    h.slot("a", &h.cache);
+    b["windows"]["primary"]["observed_at"] = json!(h.at - 800);
+    h.slot("b", &b);
+    let (inv, _) = h.check("stale-month", false, "deferred");
+    assert_eq!(inv["pools"][0]["ceiling"], 0);
+}
+
+#[test]
+fn stale_alias_refused_unknown_and_ambiguous_are_never_proof_of_absence() {
+    let h = Host::new();
+    for (field, val) in [
+        ("known", json!({"something":SOL})),
+        ("known", json!({"GPT-6.2-SOL-high":"suffix"})),
+        ("known", Value::Null),
+        ("codex_rows", json!([{"id":"other","model":"other"}])),
+        ("codex_rows", json!([{"model":SOL}])),
+        ("codex_rows", json!([])),
+        ("refused", json!({(SOL):h.at-4000})),
+        ("ask_again_at", json!(h.at - 1)),
+        ("unlisted", json!(true)),
+    ] {
+        let mut b = lacks(&h);
+        b["models"][field] = val;
+        h.slot("b", &b);
+        let sample = h.sample(false).unwrap();
+        assert!(sample.inventory.pairs.is_empty(), "{field}");
+    }
+}
+
+#[test]
+fn operator_ceiling_can_only_restrict_the_serial_policy() {
+    let mut h = Host::new();
+    h.authority["ceiling"] = json!(3);
+    h.check("no-room", true, "deferred");
+    h.check("one", false, "preview");
+}
+
+#[test]
+fn signed_out_only_and_disabled_peers_do_not_grant_admission() {
+    let h = Host::new();
+    let mut b = h.cache.clone();
+    b["signed_out_at"] = json!(h.at - 10);
+    h.slot("b", &b);
+    h.slot("a", &b);
+    let sample = h.sample(false).unwrap();
+    assert!(sample.inventory.pairs.is_empty());
+    assert_eq!(sample.audit["rotating_slots"], 0);
+    h.slot("a", &h.cache);
+    let mut disabled = h.cache.clone();
+    disabled["disabled_by_user"] = json!(true);
+    h.slot("b", &disabled);
+    let (inv, audit) = h.check("disabled", false, "deferred");
+    assert_eq!(inv["pools"][0]["ceiling"], 0);
+    assert_eq!(audit["rotating_slots"], 2);
+}
+
+#[test]
+fn second_of_login_does_not_establish_monthly_freshness() {
+    let h = Host::new();
+    let mut b = lacks(&h);
+    b["signed_in_at"] = json!(h.at - 40);
+    b["models"]["ask_again_at"] = json!(h.at + 3590);
+    h.slot("b", &b);
+    let (cut, audit) = h.check("simultaneous", false, "deferred");
+    assert_eq!(audit["catalog"]["pairs"][0]["verified_on_rotation"], true);
+    assert_eq!(cut["pools"][0]["ceiling"], 0);
+    b["windows"]["primary"]["observed_at"] = json!(h.at - 39);
+    h.slot("b", &b);
+    h.check("later", false, "preview");
 }

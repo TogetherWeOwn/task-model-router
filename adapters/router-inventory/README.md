@@ -20,8 +20,8 @@ shadow="$(mktemp -d)/capture"
 adapters/router-inventory/target/debug/router-inventory refresh "$approval" "$shadow"
 ```
 
-The optional third path supplies a current Codex capacity observation.
-Without it the producer still checks the catalog and publishes a cut.
+The optional third path supplies a current operator limit. The producer
+allows at most one router assignment, even when the operator permits more.
 The command prints a JSON status of `preview` or `deferred` with gap codes.
 Both are read-only results. No result authorizes a start.
 
@@ -39,6 +39,24 @@ and a fresh usage capture, run the [route-plan CLI](../route-plan/README.md#cli)
 root="$HOME/.local/state/task-model-router"
 route-plan preview "$shadow/t3.inventory.json" "$root/report.json" "$root/identity.key" < task.json
 ```
+
+## Rust integration
+
+Call `router_inventory::refresh(approved: &Path, capacity: Option<&Path>)`
+inside the host's dispatch operation. It returns `Result<Refresh, &'static str>`
+without writing files. Use the same capture for all three arguments to the
+planner. The optional `Refresh::write_shadow` method is for private diagnostics.
+
+```rust
+let sample = router_inventory::refresh(approved, capacity)?;
+let input = route_plan::Input { task, inventory: sample.inventory };
+let plan = route_plan::preview(&input, &sample.snapshot, &sample.report)?;
+```
+
+The caller controls both paths. Keep `sample.audit`, reports, and errors
+private. Use an error or deferral to stop the request. Never fall back to
+an earlier capture. The launcher owns the admission lock and the final
+check before starting a process.
 
 ## Input contract
 
@@ -83,26 +101,39 @@ that lower bound to the supplied count.
   a model available on only one slot. A failed relist can retain old rows.
   The listing must remain valid through the 600-second inventory lifetime.
 - The roster always retains every configured slot. The producer excludes
-  signed-out and disabled slots from `verified_on_rotation`. The current
-  planner requires certification and usable windows on the full roster.
-  Such a slot therefore keeps executable pairs out of the inventory until
-  the roster qualifies again. A model missing on a rotating slot disqualifies
-  that model across the rotation. The wrapper can forward on its current
-  account when it finds no matching slot.
+  only signed-out slots from its rotation checks. The planner must also
+  recognize signed-out slots to use the remaining rotation. A planner that
+  checks every configured slot still defers. Other unavailable states block.
+- At least one rotating slot must list the exact model and effort. A slot
+  that lacks the model can stay in the pool only if its current list and
+  catalog rows agree, no display name or alias matches, and it has no
+  refusals. This relies on harness-switch's model and effort enforcement
+  for new explicit requests. Unknown or partial effort support blocks that
+  pair. Every rotating slot still constrains usage, including a slot that
+  lacks the requested model. Recheck before launch because the wrapper can
+  forward on its current account if the last matching slot disappears.
 - Normalized account and window readings must pass the 600-second limit.
-  Codex needs a weekly or 30-day window, which can be its primary. If a
-  secondary exists, the shared inventory requires it on all slots. Mixed
-  layouts can therefore defer. The wrapper's new-session threshold also
-  applies. Account timestamps never renew individual windows.
+  Codex needs a weekly or 30-day window, which can be its primary.
+  Each required long window must be present in this capture. The producer
+  also requires a secondary in the inventory when every rotating slot has
+  one. The wrapper's new-session threshold applies. Account timestamps
+  never renew individual windows.
 - The producer uses the ranker's model measurements and the report's
   mapping version. It links only exact model and effort matches within
   seven days. It excludes coding-agent records without a verified agent
   binding. Missing measurements retain the existing ranking policy.
-- Provider room and `t3-agent-pool --local-status` independently constrain
-  free jobs. The smaller free count wins. Missing local status or a missing
-  `new-work` executable closes admission. The producer never invokes
-  `new-work` or claims a place. A launcher must enforce all placement,
-  project, and work controls again.
+- Local admission requires at least 170 GiB available on `/home`, 8 GiB
+  available host memory and 4 GiB headroom in the T3 service slice after
+  reclaimable file cache. The one-minute load and the count of running T3
+  provider turns must each be below available parallelism. The producer
+  queries the live SQLite projection read-only. Pending worktree setup
+  blocks admission because markers can overlap turns. Missing observations
+  also block. These checks do not claim a place.
+- An active remote Codex reservation closes the serial slot. The operator's
+  count must already include it. An expired or ended remote run consumes
+  no place. An operator limit can only reduce the serial allowance.
+  Without one, the ceiling of one expresses a router concurrency policy.
+  No provider job count is inferred from quota percentages.
 - Pending transactions and unresolved attempts, even expired ones, close
   admission. Reconcile through the existing dispatcher before refreshing.
   A zero ceiling denies new work. Counts on cuts without authority carry

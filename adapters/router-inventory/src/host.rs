@@ -43,7 +43,7 @@ pub fn read(path: &Path, private: bool) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub fn check_paths(root: &Path, output: &Path) -> Result<()> {
+pub fn check_paths(root: &Path) -> Result<()> {
     for path in [root, &root.join("ledger")] {
         let meta = path
             .symlink_metadata()
@@ -52,6 +52,10 @@ pub fn check_paths(root: &Path, output: &Path) -> Result<()> {
             return Err("private installation required");
         }
     }
+    Ok(())
+}
+
+pub fn outside(root: &Path, output: &Path) -> Result<()> {
     let parent = output
         .parent()
         .and_then(|p| p.canonicalize().ok())
@@ -138,35 +142,6 @@ print(json.dumps(t3_official.call("orchestrator_capabilities", {"search": "gpt-6
             .args(["-I", "-B", "-c", FETCH])
             .arg(home.join("ops/bin")),
     )
-}
-
-#[derive(Deserialize, Serialize)]
-pub struct Local {
-    allowed: bool,
-    working: u64,
-    reserved: u64,
-    limit: u64,
-}
-impl Local {
-    pub fn room(&self) -> u64 {
-        if self.allowed {
-            self.limit
-                .saturating_sub(self.working)
-                .saturating_sub(self.reserved)
-        } else {
-            0
-        }
-    }
-}
-
-pub fn has_new_work(home: &Path) -> bool {
-    home.join(".local/bin/new-work")
-        .metadata()
-        .is_ok_and(|m| m.is_file() && m.mode() & 0o100 != 0)
-}
-
-pub fn local(home: &Path) -> Result<Local> {
-    query(Command::new(home.join(".local/bin/t3-agent-pool")).arg("--local-status"))
 }
 
 #[derive(Deserialize)]
@@ -270,11 +245,37 @@ impl Slot {
         let Some(known) = &models.known else {
             return Some("unknown_models");
         };
-        if !known.contains_key(model) {
-            return Some("missing_model");
-        }
-        if !self.current {
+        if !self.current || known.is_empty() {
             return Some("unverified_catalog");
+        }
+        if !known.contains_key(model) {
+            // Access::Lacks requires ruling out the wrapper's case-insensitive
+            // IDs, display names, and effort-suffixed aliases as well.
+            let alias = known.iter().any(|(id, name)| {
+                let lower = id.to_ascii_lowercase();
+                lower == model
+                    || name.eq_ignore_ascii_case(model)
+                    || lower
+                        .strip_prefix(model)
+                        .is_some_and(|s| matches!(s, "-low" | "-medium" | "-high" | "-xhigh"))
+            });
+            let listed: Option<BTreeSet<_>> = models
+                .codex_rows
+                .iter()
+                .map(|r| {
+                    r["model"]
+                        .as_str()
+                        .filter(|id| !id.is_empty() && r["id"] == *id)
+                })
+                .collect();
+            let consistent = listed.is_some_and(|ids| {
+                ids.len() == models.codex_rows.len()
+                    && ids.iter().copied().eq(known.keys().map(String::as_str))
+            });
+            if alias || !consistent || !models.refused.is_empty() {
+                return Some("ambiguous_catalog");
+            }
+            return Some("missing_model");
         }
         let mut rows = models.codex_rows.iter().filter(|row| row["model"] == model);
         let Some(row) = rows.next() else {
@@ -376,14 +377,9 @@ pub fn capture(paths: &LocalPaths, key: &[u8; 32]) -> Result<(Snapshot, BTreeMap
             None if s.account_state == AccountState::MissingCache => Metadata::default(),
             _ => return Err("slot changed during capture"),
         };
-        let rotating = !matches!(
-            s.account_state,
-            AccountState::SignedOut | AccountState::Disabled | AccountState::ProviderDisabled
-        );
+        let rotating = s.account_state != AccountState::SignedOut;
         let mut gaps = BTreeSet::new();
-        if !rotating {
-            gaps.insert("planner_requires_full_roster");
-        } else {
+        if rotating {
             if s.shared.state != AssessmentState::Ready {
                 gaps.insert("account_or_window_unavailable");
             }
