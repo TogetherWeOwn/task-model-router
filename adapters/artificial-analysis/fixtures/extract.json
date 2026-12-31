@@ -1,0 +1,76 @@
+{
+  "schema_version": 1,
+  "extract_version": "synthetic-1",
+  "mapping_version": "synthetic-map-1",
+  "sources": {
+    "page": {
+      "endpoint": "models",
+      "captured_at": 1780000000.123456789,
+      "response": {
+        "tier": "pro",
+        "intelligence_index_version": 5.1,
+        "intelligence_index_evaluations": ["gpqa_diamond"],
+        "pagination": {"page": 1, "page_size": 2, "total_pages": 2, "has_more": true},
+        "data": [
+          {
+            "id": "benchmark-a",
+            "name": "Kite (Xhigh)",
+            "slug": "kite",
+            "release_date": "2026-01-02",
+            "evaluations": {
+              "artificial_analysis_intelligence_index": 48,
+              "gpqa_diamond": 0.580000000000000000001,
+              "ifbench": null,
+              "experimental/with~punctuation": [{"trial": 7}]
+            },
+            "performance_v3": {
+              "bucket_date": "2026-05-01",
+              "mean_output_tokens_per_second": 0,
+              "workloads": {"10k": {"mean_time_to_first_token_seconds": 2}}
+            },
+            "pricing": {"price_1m_input_tokens": 0},
+            "modalities": {"output": {"text": true}}
+          },
+          {"id": "unmapped", "name": "Kite (Medium)", "slug": "kite-medium"}
+        ]
+      }
+    },
+    "detail": {
+      "endpoint": "model_detail",
+      "captured_at": null,
+      "response": {
+        "tier": "pro",
+        "intelligence_index_version": 5.1,
+        "data": {
+          "id": "benchmark-a",
+          "name": "Kite (Xhigh)",
+          "slug": "kite",
+          "evaluations": {"gpqa_diamond": 0.58},
+          "providers": [{"id": "endpoint-a", "pricing": {"price_1m_input_tokens": 2}}]
+        }
+      }
+    },
+    "agent": {
+      "endpoint": "coding_agents",
+      "captured_at": 1780000050,
+      "response": {
+        "coding_agent_index_version": "2.1",
+        "data": [
+          {
+            "id": "agent-a",
+            "variant_of": null,
+            "agent": {"name": "Synthetic Harness"},
+            "model": {"slug": "kite-high", "effort": "high"},
+            "is_router": false,
+            "coding_agent_index": 50,
+            "time_per_task_seconds": 27
+          }
+        ]
+      }
+    }
+  },
+  "mappings": [
+    {"kind":"model","record_id":"benchmark-a","candidate":{"model":"kite","effort":"xhigh"}},
+    {"kind":"coding_agent","record_id":"agent-a","candidate":{"model":"kite","effort":"high"}}
+  ]
+}

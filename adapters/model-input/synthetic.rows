@@ -1,0 +1,9 @@
+task 1000000 review 15 100 read
+candidate fast kite low third-party true true read
+candidate deep kite high gemini true true read
+capacity gemini 5 2
+capacity third-party 3 1
+baseline deep {"model":"kite","effort":"high","timestamp":1000000,"observed_at":999950,"provenance":{"provider":"Artificial Analysis","record_id":"synthetic-high","revision":2},"record":{"accuracy":29,"extra":[{"a/b~c":-3.20e-2},0,9007199254740993,null]},"metadata":{"/accuracy":{"unit":"points","observed_at":999900}},"tasks":{"review":{"max_evidence_age_seconds":100,"weights":{"/accuracy":{"unit":"points","weight":1,"min":0,"max":200,"direction":"higher"}}}}}
+baseline fast {"model":"kite","effort":"low","timestamp":1000000,"observed_at":999950,"provenance":{"provider":"Artificial Analysis","record_id":"synthetic-low"},"record":{"accuracy":30},"metadata":{"/accuracy":{"unit":"points"}},"tasks":{"review":{"max_evidence_age_seconds":100,"weights":{"/accuracy":{"unit":"points","weight":1,"min":0,"max":200,"direction":"higher"}}}}}
+pace 60 gemini 1000000 1302400 4000 1000000 1013500 4500
+pace 60 third-party 999940 1302400 6500 1000000 1004500 6000
