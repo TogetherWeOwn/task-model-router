@@ -1,0 +1,9 @@
+[package]
+name = "model-input"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+pacing = { path = "../pacing" }
+task-model-router = { path = "../.." }
