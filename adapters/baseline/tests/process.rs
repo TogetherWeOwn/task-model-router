@@ -283,14 +283,10 @@ fn unequal_decimal_weights_round_only_after_normalization_and_averaging() {
     }
 }
 
-#[path = "../../../src/contract.rs"]
-pub mod contract;
-#[path = "../../../src/selection.rs"]
-pub mod selection;
-
 #[test]
 fn v1_selects_the_tie_and_defers_just_below_minimum_quality() {
-    use contract::{Outcome, Reason, Snapshot};
+    use task_model_router::contract::{Outcome, Reason, Snapshot};
+    use task_model_router::selection::select;
     for (value, reason) in [
         ("29", Reason::Selected),
         ("28.999999999999999999", Reason::BelowMinimumQuality),
@@ -311,7 +307,7 @@ fn v1_selects_the_tie_and_defers_just_below_minimum_quality() {
             get(&report, "effort"),
             get(get(&report, "evidence"), "batch")
         );
-        let decision = selection::select(&Snapshot::parse(&snapshot).unwrap());
+        let decision = select(&Snapshot::parse(&snapshot).unwrap());
         assert_eq!(decision.reasons["kite"], reason);
         assert_eq!(
             decision.outcome == Outcome::Deferred,
