@@ -1,3 +1,5 @@
+mod observations;
+
 use crate::{MAX_AGE, Result, WEEK, catalog::Live};
 use route_plan::{
     Record,
@@ -221,9 +223,38 @@ struct Models {
     codex_rows: Vec<Value>,
 }
 
+fn effort_name(value: &Value) -> Option<&str> {
+    value
+        .as_str()
+        .or_else(|| value["reasoningEffort"].as_str())
+        .or_else(|| value["effort"].as_str())
+}
+
+#[derive(Default, Deserialize)]
+struct Metadata {
+    #[serde(default)]
+    models: Models,
+    signed_in_at: Option<u64>,
+    unsure_since: Option<u64>,
+}
+
+impl Metadata {
+    // A successful harness-switch listing lasts one hour. Failed refreshes
+    // can retain old rows with a new retry time.
+    fn current(&self, at: u64) -> bool {
+        !self.models.unlisted
+            && self.models.ask_again_at > at + MAX_AGE
+            && self.models.ask_again_at <= at + 3600
+            && self
+                .signed_in_at
+                .is_none_or(|t| t < self.models.ask_again_at.saturating_sub(3600))
+    }
+}
+
 #[derive(Serialize)]
 pub struct Slot {
     state: AccountState,
+    supplemented: bool,
     windows: BTreeMap<String, usage::WindowState>,
     pub gaps: BTreeSet<&'static str>,
     pub rotating: bool,
@@ -287,14 +318,7 @@ impl Slot {
             || !(row["defaultServiceTier"].is_null() || row["defaultServiceTier"] == "default")
             || !row["supportedReasoningEfforts"]
                 .as_array()
-                .is_some_and(|items| {
-                    items.iter().any(|v| {
-                        v.as_str()
-                            .or_else(|| v["reasoningEffort"].as_str())
-                            .or_else(|| v["effort"].as_str())
-                            == Some(effort)
-                    })
-                })
+                .is_some_and(|items| items.iter().any(|v| effort_name(v) == Some(effort)))
         {
             return Some("unsupported_effort");
         }
@@ -304,7 +328,11 @@ impl Slot {
 
 // Use the normalizer itself to match a cache filename to the configured opaque
 // identity. Neither directory order nor the order of the status array is stable.
-pub fn capture(paths: &LocalPaths, key: &[u8; 32]) -> Result<(Snapshot, BTreeMap<String, Slot>)> {
+pub fn capture(
+    paths: &LocalPaths,
+    key: &[u8; 32],
+    root: &Path,
+) -> Result<(Snapshot, BTreeMap<String, Slot>)> {
     #[derive(Default, Deserialize)]
     struct Config {
         #[serde(default)]
@@ -314,11 +342,15 @@ pub fn capture(paths: &LocalPaths, key: &[u8; 32]) -> Result<(Snapshot, BTreeMap
     struct Codex {
         new_session_max_used: Option<f64>,
     }
-    #[derive(Default, Deserialize)]
-    struct Metadata {
-        #[serde(default)]
-        models: Models,
-        signed_in_at: Option<u64>,
+    // A status-only state override must never become the live authority.
+    let live_dir = paths
+        .state_dir
+        .join("codex")
+        .canonicalize()
+        .map_err(|_| "missing Codex state")?;
+    let private = root.canonicalize().map_err(|_| "missing installation")?;
+    if live_dir.starts_with(private.join("observations")) {
+        return Err("observation cache cannot be live state");
     }
     let config = read(&paths.config_file, false)?;
     let rules: Config = toml::from_str(std::str::from_utf8(&config).map_err(|_| "invalid config")?)
@@ -357,7 +389,8 @@ pub fn capture(paths: &LocalPaths, key: &[u8; 32]) -> Result<(Snapshot, BTreeMap
             caches.insert(id.clone(), (path.clone(), read(&path, false)?));
         }
     }
-    let snapshot = usage::collect(paths, key, MAX_AGE).map_err(|_| "usage recapture failed")?;
+    let observations = observations::read(root, &first, &caches);
+    let mut snapshot = usage::collect(paths, key, MAX_AGE).map_err(|_| "usage recapture failed")?;
     if config != read(&paths.config_file, false)?
         || first
             .statuses
@@ -367,16 +400,34 @@ pub fn capture(paths: &LocalPaths, key: &[u8; 32]) -> Result<(Snapshot, BTreeMap
     {
         return Err("roster changed");
     }
+    let observations = observations.filter(|before| {
+        crate::validate_rotation(&first, &snapshot).is_ok()
+            && observations::read(root, &snapshot, &caches).as_ref() == Some(before)
+    });
+    let time = usage::CaptureTime {
+        started_at_us: first.capture_started_at_us,
+        finished_at_us: snapshot.captured_at_us,
+    };
     let at = snapshot.captured_at_us / 1_000_000;
     let mut slots = BTreeMap::new();
-    for s in snapshot.statuses.iter().filter(|s| s.pool == Pool::Codex) {
-        let data: Metadata = match caches.get(&s.account_id) {
+    for s in snapshot
+        .statuses
+        .iter_mut()
+        .filter(|s| s.pool == Pool::Codex)
+    {
+        let mut data: Metadata = match caches.get(&s.account_id) {
             Some((path, bytes)) if read(path, false)? == *bytes => {
                 serde_json::from_slice(bytes).map_err(|_| "invalid slot metadata")?
             }
             None if s.account_state == AccountState::MissingCache => Metadata::default(),
             _ => return Err("slot changed during capture"),
         };
+        let supplemented = observations
+            .as_ref()
+            .and_then(|o| o.get(&s.account_id))
+            .is_some_and(|(name, bytes)| {
+                observations::supplement(s, &mut data, name, bytes, time, key)
+            });
         let rotating = s.account_state != AccountState::SignedOut;
         let mut gaps = BTreeSet::new();
         if rotating {
@@ -396,19 +447,13 @@ pub fn capture(paths: &LocalPaths, key: &[u8; 32]) -> Result<(Snapshot, BTreeMap
                 gaps.insert("new_session_limit");
             }
         }
-        // harness-switch #167 keeps a successful listing for one hour.
-        // A failed refresh can retain a previous list and set a new retry time.
+        let current = data.current(at);
         let models = data.models;
-        let current = !models.unlisted
-            && models.ask_again_at > at + MAX_AGE
-            && models.ask_again_at <= at + 3600
-            && data
-                .signed_in_at
-                .is_none_or(|t| t < models.ask_again_at.saturating_sub(3600));
         slots.insert(
             s.account_id.clone(),
             Slot {
                 state: s.account_state,
+                supplemented,
                 windows: s
                     .windows
                     .iter()

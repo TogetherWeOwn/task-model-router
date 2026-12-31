@@ -607,3 +607,5 @@ fn recheck_preserves_quota_authority_across_elapsed_time_and_account_changes() {
     after.statuses.remove(idx);
     assert!(crate::validate_rotation(&before, &after).is_err());
 }
+
+mod observations;
