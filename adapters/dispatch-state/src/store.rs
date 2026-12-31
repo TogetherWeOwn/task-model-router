@@ -359,12 +359,6 @@ impl Store {
             attempt.resolved_at = Some(now);
             locked.journal.pending = Some(Pending::Release(key(id, number)));
         }
-        if matches!(event, Event::Stopped { .. }) {
-            locked
-                .journal
-                .observations
-                .stopped(&decision.offer.capacity, seconds(now)?);
-        }
         decision.observation = Some(event);
         let record = records.get_mut(id).ok_or(Error::Unknown)?;
         record.attempts[usize::from(number - 1)] = attempt.clone();

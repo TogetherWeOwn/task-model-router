@@ -93,6 +93,10 @@ fn window_family(name: &str) -> Option<&str> {
     CLAUDE_FAMILIES.contains(&family).then_some(family)
 }
 
+fn applies(family: Option<&str>, name: &str) -> bool {
+    family.is_none_or(|f| window_family(name).is_none_or(|w| w == f))
+}
+
 impl Capacity {
     fn rotation_family(&self) -> Option<&str> {
         (self.pool == Pool::Claude)
@@ -114,8 +118,7 @@ impl Capacity {
     }
 
     fn applies(&self, name: &str) -> bool {
-        self.family()
-            .is_none_or(|f| window_family(name).is_none_or(|w| w == f))
+        applies(self.family(), name)
     }
 
     pub(crate) fn valid(&self) -> bool {
@@ -263,9 +266,38 @@ pub(crate) fn validate(request: &Request, offers: &[Offer]) -> Result<(), Error>
 }
 
 #[derive(Default)]
-struct PendingUsage<'a> {
-    jobs: u64,
-    units: BTreeMap<&'a str, u64>,
+struct AccountUsage<'a> {
+    active: Vec<&'a Capacity>,
+    last_stop: BTreeMap<Option<&'a str>, u64>,
+}
+
+impl AccountUsage<'_> {
+    fn held_units(&self, window: &Window) -> Result<u64, Block> {
+        if self
+            .last_stop
+            .iter()
+            .any(|(family, &at)| window.observed_at <= at && applies(*family, &window.name))
+        {
+            return Err(Block::Stale);
+        }
+
+        let mut held = 0_u64;
+        for capacity in &self.active {
+            if !capacity.applies(&window.name) {
+                continue;
+            }
+            let original = capacity.windows.iter().find(|w| w.name == window.name);
+            let Some(WindowUsage::Metered {
+                units_per_assignment,
+                ..
+            }) = original.map(|w| w.usage)
+            else {
+                return Err(Block::Full);
+            };
+            held = held.saturating_add(units_per_assignment);
+        }
+        Ok(held)
+    }
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -277,7 +309,8 @@ struct Account {
     unavailable: BTreeSet<String>,
     required: BTreeSet<String>,
     windows: BTreeMap<String, Window>,
-    stopped: BTreeMap<String, u64>,
+    #[serde(default, rename = "stopped", skip_serializing)]
+    _legacy_window_stops: BTreeMap<String, u64>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -287,14 +320,6 @@ pub(crate) struct Observations {
 }
 
 impl Observations {
-    pub(crate) fn stopped(&mut self, capacity: &Capacity, at: u64) {
-        let account = self.latest.entry(capacity.key()).or_default();
-        for window in &capacity.windows {
-            let time = account.stopped.entry(window.name.clone()).or_default();
-            *time = (*time).max(at);
-        }
-    }
-
     pub(crate) fn observe(&mut self, c: &Capacity, now: u64) {
         if c.observed_at > now {
             return;
@@ -344,7 +369,7 @@ impl Observations {
         }
     }
 
-    fn check(&self, c: &Capacity, now: u64, pending: Option<&PendingUsage>) -> Result<(), Block> {
+    fn check(&self, c: &Capacity, now: u64, usage: Option<&AccountUsage>) -> Result<(), Block> {
         c.check_time(now)?;
         if c.required_windows.is_empty()
             || c.required_windows
@@ -354,16 +379,6 @@ impl Observations {
             return Err(Block::MissingWindow);
         }
         let prior = self.latest.get(&c.key()).ok_or(Block::Future)?;
-        for w in &c.windows {
-            if matches!(w.usage, WindowUsage::Metered { .. })
-                && prior
-                    .stopped
-                    .get(&w.name)
-                    .is_some_and(|at| w.observed_at <= *at)
-            {
-                return Err(Block::Stale);
-            }
-        }
         if prior.observed_at != c.observed_at
             || prior.ceiling != c.ceiling
             || prior.max_age_seconds != c.max_age_seconds
@@ -388,10 +403,10 @@ impl Observations {
             return Err(Block::Unavailable);
         }
         for w in &c.windows {
-            let held = pending
-                .and_then(|p| p.units.get(w.name.as_str()))
-                .copied()
-                .unwrap_or_default();
+            let held = match (w.usage, usage) {
+                (WindowUsage::Metered { .. }, Some(account)) => account.held_units(w)?,
+                _ => 0,
+            };
             w.usage.check(held)?;
         }
         Ok(())
@@ -411,27 +426,36 @@ impl Observations {
             .map_err(|_| reservations::Error::InvalidInput)?
             .as_secs();
         attempt.decided_at = now;
-        let mut unresolved = BTreeMap::new();
+        let mut usage = BTreeMap::new();
         for record in records.values() {
-            if let Some(decision) = record.unresolved() {
-                if !decision.mismatches.is_empty() {
-                    attempt.skipped.push(Block::ReconcileMismatch);
-                    return Ok(None);
+            let Some(previous) = record.attempts.last() else {
+                continue;
+            };
+            let Some(decision) = &previous.decision else {
+                continue;
+            };
+            let capacity = &decision.offer.capacity;
+            let account = usage
+                .entry(capacity.key())
+                .or_insert_with(AccountUsage::default);
+            match &decision.observation {
+                Some(Event::ConfirmedNoStart) => {}
+                Some(Event::Stopped { .. }) => {
+                    let at = previous
+                        .resolved_at
+                        .ok_or(reservations::Error::Corrupt)?
+                        .duration_since(UNIX_EPOCH)
+                        .map_err(|_| reservations::Error::Corrupt)?
+                        .as_secs();
+                    let last = account.last_stop.entry(capacity.family()).or_default();
+                    *last = (*last).max(at);
                 }
-                let capacity = &decision.offer.capacity;
-                let pending = unresolved
-                    .entry(capacity.key())
-                    .or_insert_with(PendingUsage::default);
-                pending.jobs += 1;
-                for w in &capacity.windows {
-                    if let WindowUsage::Metered {
-                        units_per_assignment,
-                        ..
-                    } = w.usage
-                    {
-                        let held = pending.units.entry(&w.name).or_default();
-                        *held = held.saturating_add(units_per_assignment);
+                None | Some(Event::Started(_)) => {
+                    if !decision.mismatches.is_empty() {
+                        attempt.skipped.push(Block::ReconcileMismatch);
+                        return Ok(None);
                     }
+                    account.active.push(capacity);
                 }
             }
         }
@@ -445,7 +469,7 @@ impl Observations {
                 .iter()
                 .find(|r| r.bucket_id == pool)
                 .map_or(0, |r| r.reserved_capacity);
-            let pending = unresolved.get(&pool);
+            let account = usage.get(&pool);
             if request
                 .pin
                 .as_ref()
@@ -454,12 +478,12 @@ impl Observations {
                 attempt.skipped.push(Block::Pin);
                 continue;
             }
-            if let Err(block) = self.check(c, seconds, pending) {
+            if let Err(block) = self.check(c, seconds, account) {
                 attempt.skipped.push(block);
                 continue;
             }
             let ceiling = c.ceiling;
-            if live.max(pending.map_or(0, |p| p.jobs)) >= ceiling {
+            if live.max(account.map_or(0, |a| a.active.len() as u64)) >= ceiling {
                 attempt.skipped.push(Block::Full);
             } else {
                 attempt.decision = Some(Decision {

@@ -79,9 +79,12 @@ families. The inventory must map each model to its correct family.
 Set `ceiling` to the concurrent jobs allowed after external holds, including
 the jobs managed by this store. Exclude local reservations from external
 counts. Percent windows block at 10,000 basis points. Metered windows
-subtract the original unit cost of each unresolved assignment that uses
-that window before checking the new assignment's cost.
-After a run stops, refresh metered counts in a later second before reuse.
+subtract each applicable unresolved assignment's original unit cost.
+If a meter appears after admission or replaces a percentage, an existing
+assignment can lack a cost for it. In that case, admission waits until
+the host reconciles the assignment. A confirmed no-start frees the hold.
+After a run stops, each applicable meter needs a sample from a later
+second, even if the host first reports the meter after the stop.
 Percentages do not predict the cost of the next assignment.
 
 ## Storage and verification
