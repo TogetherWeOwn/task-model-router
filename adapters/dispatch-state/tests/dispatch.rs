@@ -909,6 +909,25 @@ fn metered_family_windows_charge_only_applicable_holds() {
     create(&store, "two", &[b]);
 }
 
+fn stop_first(store: &Store, outcome: Outcome) {
+    store
+        .reconcile(
+            "first",
+            1,
+            Event::Stopped {
+                actual: Actual {
+                    run_id: "run".into(),
+                    provider: None,
+                    model: None,
+                    effort: None,
+                },
+                outcome,
+                usage: None,
+            },
+        )
+        .unwrap();
+}
+
 fn with_meter(mut o: Offer, name: &str, limit: u64, cost: u64) -> Offer {
     o.capacity.required_windows.push(name.into());
     o.capacity.windows.push(Window {
@@ -985,7 +1004,7 @@ fn new_meter_needs_a_later_sample_after_a_rotation_stops() {
 }
 
 #[test]
-fn new_meter_does_not_estimate_a_pending_runs_cost_from_a_later_offer() {
+fn new_meter_never_guesses_an_existing_hold_cost() {
     for pool in [
         Pool::Codex,
         Pool::Claude,
@@ -996,34 +1015,19 @@ fn new_meter_does_not_estimate_a_pending_runs_cost_from_a_later_offer() {
         let mut base = offer(pool);
         base.capacity.ceiling = 3;
         create(&store, "first", std::slice::from_ref(&base));
-        let next = with_meter(base.clone(), "extra", u64::MAX, 1);
+        let next = with_meter(base, "extra", u64::MAX, 1);
         blocked(&store, "second", &next, Block::Full);
         let mut other = next.clone();
         other.capacity.source_id = "unrelated".into();
         create(&store, "independent", &[other]);
-        store
-            .reconcile(
-                "first",
-                1,
-                Event::Stopped {
-                    actual: Actual {
-                        run_id: "run".into(),
-                        provider: None,
-                        model: None,
-                        effort: None,
-                    },
-                    outcome: Outcome::Failure,
-                    usage: None,
-                },
-            )
-            .unwrap();
+        stop_first(&store, Outcome::Failure);
         let later = with_meter(next, "another", 100, 1);
         blocked(&store, "third", &later, Block::Stale);
     }
 }
 
 #[test]
-fn new_meter_applies_only_to_the_matching_family_even_if_first_seen_after_stop() {
+fn new_meter_applies_only_to_the_matching_family() {
     let (_dir, store) = fixture();
     let mut base = offer(Pool::Claude);
     base.capacity.ceiling = 3;
@@ -1032,28 +1036,15 @@ fn new_meter_applies_only_to_the_matching_family_even_if_first_seen_after_stop()
     opus.capacity.required_windows.pop();
     create(&store, "first", std::slice::from_ref(&opus));
     let sonnet = with_meter(family(&base, "sonnet"), "other.seven_day_sonnet", 1, 1);
-    create(&store, "sibling", &[sonnet]);
-    let matching = with_meter(opus.clone(), "slot.seven_day_opus", 2, 1);
+    create(&store, "sibling", std::slice::from_ref(&sonnet));
+    let matching = with_meter(opus, "slot.seven_day_opus", 2, 1);
     blocked(&store, "second", &matching, Block::Full);
+    stop_first(&store, Outcome::Cancelled);
+    blocked(&store, "third", &matching, Block::Stale);
     store
-        .reconcile(
-            "first",
-            1,
-            Event::Stopped {
-                actual: Actual {
-                    run_id: "run".into(),
-                    provider: None,
-                    model: None,
-                    effort: None,
-                },
-                outcome: Outcome::Cancelled,
-                usage: None,
-            },
-        )
+        .reconcile("sibling", 1, Event::ConfirmedNoStart)
         .unwrap();
-    let mut after = with_meter(matching, "other.seven_day_opus", 2, 1);
-    after.capacity.windows[2].observed_at = now();
-    blocked(&store, "third", &after, Block::Stale);
+    create(&store, "sibling-again", &[sonnet]);
 }
 
 #[test]
@@ -1061,22 +1052,51 @@ fn new_meter_first_published_after_stop_rejects_a_pre_stop_sample() {
     let (_dir, store) = fixture();
     let base = offer(Pool::Claude);
     create(&store, "first", &[family(&base, "haiku")]);
-    store
-        .reconcile(
-            "first",
-            1,
-            Event::Stopped {
-                actual: Actual {
-                    run_id: "run".into(),
-                    provider: None,
-                    model: None,
-                    effort: None,
-                },
-                outcome: Outcome::Success,
-                usage: None,
-            },
-        )
-        .unwrap();
+    stop_first(&store, Outcome::Success);
     let next = with_meter(family(&base, "fable"), "shared", 1, 1);
     blocked(&store, "second", &next, Block::Stale);
+}
+
+#[test]
+fn shared_meter_sums_original_units_once_across_families() {
+    let (_dir, store) = fixture();
+    let mut base = offer(Pool::Claude);
+    base.capacity.ceiling = 4;
+    for (index, (name, cost)) in [("fable", 4), ("haiku", 3), ("opus", 2), ("sonnet", 1)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut o = with_meter(family(&base, name), "slot.shared", 9, cost);
+        o.capacity.windows.last_mut().unwrap().observed_at += index as u64;
+        if name == "sonnet" {
+            blocked(&store, name, &o, Block::Full);
+        } else {
+            create(&store, name, &[o]);
+        }
+    }
+}
+
+#[test]
+fn new_meter_cannot_infer_units_from_an_expired_percentage_window() {
+    let (_dir, store) = fixture();
+    let mut o = offer(Pool::Codex);
+    o.capacity.ceiling = 2;
+    o.capacity.windows[0].reset_at = now() + 2;
+    create(&store, "first", std::slice::from_ref(&o));
+    let w = &mut o.capacity.windows[0];
+    let reset = UNIX_EPOCH + Duration::from_secs(w.reset_at);
+    std::thread::sleep(reset.duration_since(SystemTime::now()).unwrap_or_default());
+    w.observed_at = now();
+    w.reset_at += 3600;
+    w.usage = WindowUsage::Metered {
+        limit: 100,
+        used: 0,
+        reserved: 0,
+        units_per_assignment: 3,
+    };
+    blocked(&store, "unknown", &o, Block::Full);
+    store
+        .reconcile("first", 1, Event::ConfirmedNoStart)
+        .unwrap();
+    create(&store, "resolved", &[o]);
 }
