@@ -279,6 +279,8 @@ impl Host {
         if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
             return Err("private state required");
         }
+        route_plan::Router::open(root.join("ledger"))
+            .map_err(|_| "cannot initialize private ledger")?;
         let store = Store::open(root.join("ledger")).map_err(|_| "cannot open store")?;
         Ok(Self { home, root, store })
     }
@@ -340,7 +342,7 @@ impl Host {
         Ok(())
     }
 
-    pub fn dispatch(
+    fn dispatch(
         &self,
         request: &Request,
         n: u8,
@@ -394,7 +396,7 @@ impl Host {
         let before_start = || {
             let spec = build(destination, &request.id, n, &decision.offer.target)?;
             self.check(destination)?;
-            if SystemTime::now() >= decision.expires_at {
+            if SystemTime::now() >= route_plan::launch_before(decision) {
                 return Err("reservation expired");
             }
             Command::new(self.home.join(".local/bin").join(spec.program))
@@ -443,3 +445,6 @@ impl Host {
 
 #[cfg(test)]
 mod tests;
+
+mod operation;
+pub use operation::Assignment;

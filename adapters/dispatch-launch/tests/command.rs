@@ -1,0 +1,169 @@
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[test]
+fn booked_settings_reach_the_process_and_only_a_matching_completed_run_releases_capacity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let root = home.join(".local/state/task-model-router");
+    for path in [
+        "state/codex",
+        "state/claude",
+        ".local/bin",
+        ".t3/userdata",
+        ".local/state/task-model-router",
+    ] {
+        fs::create_dir_all(home.join(path)).unwrap();
+    }
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        - 5;
+    let shift = |file: &str| {
+        [
+            1780000060u64,
+            1780000050,
+            1780000040,
+            1780010000,
+            1780400000,
+            1780200000,
+        ]
+        .into_iter()
+        .fold(file.to_owned(), |s, t| {
+            s.replace(&t.to_string(), &(now + t - 1780000060).to_string())
+        })
+    };
+    fs::write(
+        home.join("config"),
+        include_str!("../../route-plan/fixtures/config.toml"),
+    )
+    .unwrap();
+    for path in ["state/codex/a.json", "state/codex/b.json"] {
+        fs::write(
+            home.join(path),
+            shift(include_str!("../../route-plan/fixtures/codex.json")),
+        )
+        .unwrap();
+    }
+    fs::write(
+        home.join("state/claude/a.json"),
+        shift(include_str!("../../route-plan/fixtures/claude.json")),
+    )
+    .unwrap();
+    fs::write(root.join("identity.key"), [42; 32]).unwrap();
+    fs::set_permissions(root.join("identity.key"), fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(
+        root.join("report.json"),
+        shift(include_str!("../../route-plan/fixtures/report.json")),
+    )
+    .unwrap();
+    fs::write(
+        root.join("t3.inventory.json"),
+        shift(include_str!("../../route-plan/fixtures/inventory.json")),
+    )
+    .unwrap();
+    let task: Value =
+        serde_json::from_str(include_str!("../../route-plan/fixtures/task.json")).unwrap();
+    let assignment = json!({"task":task,"destination":{"consumer":"t3","project":"mcp:project"}});
+    fs::write(home.join("task"), assignment.to_string()).unwrap();
+    let cli = home.join(".local/bin/t3");
+    fs::write(
+        &cli,
+        r#"#!/bin/sh
+set -eu
+cat >/dev/null
+printf '%s\n' "$@" >> "$HOME/args"
+printf '%s\n' '{"threadId":"mcp:thread","runId":"run:one"}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(cli, fs::Permissions::from_mode(0o700)).unwrap();
+    let settings = home.join(".t3/userdata/settings.json");
+    fs::write(&settings, "{}").unwrap();
+    let db = Connection::open(home.join(".t3/userdata/statev2.sqlite")).unwrap();
+    db.execute_batch("CREATE TABLE projection_projects(project_id,default_model_selection_json,deleted_at,archived_at);
+        INSERT INTO projection_projects VALUES('mcp:project',NULL,NULL,NULL);
+        CREATE TABLE orchestration_v2_projection_runs(run_id,thread_id,ordinal,status,payload_json,provider_instance_id);
+        CREATE TABLE orchestration_v2_projection_run_attempts(run_id,attempt_id,thread_id,status,provider_instance_id);
+        CREATE TABLE orchestration_v2_projection_provider_turns(run_attempt_id,thread_id,status,started_at,completed_at,payload_json);").unwrap();
+    let call = |args: &[&str], ok: bool| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_task-model-router"))
+            .args(args)
+            .current_dir(home)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", home)
+            .env("HARNESS_SWITCH_CONFIG", home.join("config"))
+            .env("HARNESS_SWITCH_DATA_DIR", home.join("data"))
+            .env("HARNESS_SWITCH_STATE_DIR", home.join("state"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"private-input")
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(
+            out.status.success(),
+            ok,
+            "{:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("private-input"));
+        if ok {
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()
+        } else {
+            assert!(out.stdout.is_empty());
+            Value::Null
+        }
+    };
+    let dispatch = ["dispatch", "task"];
+    assert_eq!(call(&["preview", "task"], true)["status"], "preview");
+    call(&dispatch, false);
+    fs::write(root.join("t3.enabled"), "mcp:project").unwrap();
+    fs::write(&settings,r#"{"projectSettingsOverrides":{"mcp:project":{"defaultModelSelection":{"model":"user"}}}}"#).unwrap();
+    call(&dispatch, false);
+    fs::write(&settings, "{}").unwrap();
+    assert!(!home.join("args").exists());
+    let result = call(&dispatch, true);
+    assert_eq!(result["status"], "accepted", "{result}");
+    let target = &result["record"]["attempts"][0]["decision"]["target"];
+    assert_eq!(target["model"], "kite");
+    assert_eq!(target["effort"], "xhigh");
+    assert_eq!(call(&dispatch, true)["status"], "existing");
+    let args = fs::read_to_string(home.join("args")).unwrap();
+    assert!(args.contains("--model\nkite\n--option\nreasoningEffort=xhigh\n"));
+    assert_eq!(args.matches("--model\n").count(), 1);
+    fs::rename(root.join("t3.enabled"), root.join("t3.disabled")).unwrap();
+    call(&dispatch, false);
+    let resolve = ["reconcile-t3", "review-42", "1"];
+    call(&resolve, false);
+    db.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('run:one','mcp:thread',1,'completed',?,'codex-auto')",
+        [json!({"modelSelection":{"instanceId":"codex-auto","model":"kite","options":[{"id":"reasoningEffort","value":"xhigh"}]}}).to_string()]).unwrap();
+    db.execute_batch("INSERT INTO orchestration_v2_projection_run_attempts VALUES ('run:one','a','mcp:thread','completed','codex-auto')").unwrap();
+    call(&resolve, false);
+    db.execute("INSERT INTO orchestration_v2_projection_provider_turns VALUES ('a','mcp:thread','completed',1,2,?)",
+        [json!({"model":"kite","turnTokenUsage":{"models":["kite"],"usageStatus":"complete","usageScope":"main_agent","inputTokens":20,"outputTokens":6}}).to_string()]).unwrap();
+    let observed = call(&resolve, true);
+    assert_eq!(observed["proof"]["verdict"], "model_confirmed");
+    assert!(observed["proof"]["observed_effort"].is_null());
+    assert_eq!(call(&resolve, true), observed);
+    assert_eq!(
+        call(&["inspect", "review-42"], true)["attempts"][0]["decision"]["observation"]["stopped"]
+            ["usage"]["output_tokens"],
+        6
+    );
+    assert_eq!(fs::read_to_string(home.join("args")).unwrap(), args);
+}
