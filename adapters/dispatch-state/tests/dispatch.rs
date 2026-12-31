@@ -854,3 +854,35 @@ fn changed_unit_estimate_cannot_discount_a_pending_launch() {
         .unwrap();
     create(&store, "retry", &[o]);
 }
+
+#[test]
+fn extending_reset_cannot_revive_a_pre_reset_observation() {
+    let (_dir, store) = fixture();
+    let mut o = offer(Pool::Codex);
+    o.capacity.windows[0].reset_at = now();
+    store.observe(&o.capacity).unwrap();
+    o.capacity.windows[0].reset_at += 3600;
+    blocked(&store, "replayed", &o, Block::Rollback);
+    o.capacity.windows[0].observed_at = now();
+    create(&store, "new", &[o]);
+}
+
+#[test]
+fn ledger_delay_rechecks_reset_before_authorizing_launch() {
+    let (dir, store) = fixture();
+    let lock = hold_ledger(&dir);
+    let mut o = offer(Pool::Codex);
+    let reset_at = now() + 1;
+    o.capacity.windows[0].reset_at = reset_at;
+    let admission = std::thread::scope(|s| {
+        let handle = s.spawn(|| store.admit(&request("waiting"), 1, &[o]).unwrap());
+        wait_for_intent(&dir);
+        let reset = UNIX_EPOCH + Duration::from_secs(reset_at);
+        std::thread::sleep(reset.duration_since(SystemTime::now()).unwrap_or_default());
+        drop(lock);
+        handle.join().unwrap()
+    });
+    let Admission::Deferred(attempt) = admission else { panic!("{admission:?}") };
+    assert_eq!(attempt.skipped, [Block::Reset]);
+    assert!(store.unresolved().unwrap().is_empty());
+}
