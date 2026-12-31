@@ -1,0 +1,177 @@
+use super::*;
+use router_dispatch_state::{Capacity, Offer, Pool, Window, WindowUsage};
+
+fn staging(script: &str) -> (tempfile::TempDir, Host, Request, Destination, Offer) {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join(".local/state/task-model-router");
+    fs::create_dir_all(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(path.join("t3.enabled"), "mcp:project").unwrap();
+    let program = tmp.path().join(".local/bin/t3");
+    fs::create_dir_all(program.parent().unwrap()).unwrap();
+    fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\nset -eu\ncat >/dev/null\nprintf x >> '{}'\n{script}\n",
+            path.join("calls").display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(program, fs::Permissions::from_mode(0o700)).unwrap();
+    let host = Host::open(tmp.path().to_owned()).unwrap();
+    let request = Request {
+        id: "job".into(),
+        consumer: Consumer::T3,
+        task_class: "coding".into(),
+        required_capabilities: vec![],
+        pin: None,
+        session_id: None,
+        ttl_seconds: 60,
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let offer = Offer {
+        target: Target {
+            provider: Provider::Codex,
+            model: "example".into(),
+            effort: "high".into(),
+        },
+        capacity: Capacity {
+            pool: Pool::Codex,
+            source_id: "account".into(),
+            ceiling: 1,
+            available: true,
+            observed_at: now,
+            max_age_seconds: 120,
+            required_windows: vec!["weekly".into()],
+            windows: vec![Window {
+                name: "weekly".into(),
+                observed_at: now,
+                reset_at: now + 600,
+                usage: WindowUsage::Percent { used_bps: 500 },
+            }],
+        },
+        policy_version: "p1".into(),
+        evidence_version: "e1".into(),
+        reasons: vec!["quality".into()],
+    };
+    (
+        tmp,
+        host,
+        request,
+        Destination::T3 {
+            project: "mcp:project".into(),
+        },
+        offer,
+    )
+}
+
+#[test]
+fn the_only_launch_survives_lost_replies_and_disabled_routing() {
+    for (script, accepted) in [
+        ("echo '{\"threadId\":\"mcp:launch:example\"}'", true),
+        ("echo '{' ", false),
+        ("exit 1", false),
+    ] {
+        let (tmp, host, r, d, offer) = staging(script);
+        let run = |h: &Host| {
+            h.dispatch(&r, 1, &d, b"private input", || {
+                h.store
+                    .admit(&r, 1, std::slice::from_ref(&offer))
+                    .map_err(|_| "admission")
+            })
+        };
+        let result = run(&host);
+        assert_eq!(
+            matches!(result, Ok(ResultOfLaunch::Accepted(_))),
+            accepted,
+            "{result:?}"
+        );
+        let after = Host::open(tmp.path().to_owned()).unwrap();
+        assert!(matches!(run(&after), Ok(ResultOfLaunch::Existing(_))));
+        let prior = after
+            .store
+            .inspect("job")
+            .unwrap()
+            .unwrap()
+            .attempts
+            .remove(0);
+        assert!(
+            after
+                .dispatch(&r, 1, &d, b"private input", || Ok(Admission::Created(
+                    prior
+                )))
+                .is_err()
+        );
+        fs::rename(host.root.join("t3.enabled"), host.root.join("t3.disabled")).unwrap();
+        assert!(
+            after
+                .dispatch(&r, 1, &d, b"test", || panic!("disabled"))
+                .is_err()
+        );
+        assert_eq!(fs::read(host.root.join("calls")).unwrap(), b"x");
+        assert_eq!(after.store.unresolved().unwrap().len(), 1);
+        assert!(
+            !fs::read_to_string(host.ledger().join("dispatch.json"))
+                .unwrap()
+                .contains("private input")
+        );
+    }
+}
+
+#[test]
+fn withdrawal_during_admission_never_launches_and_frees_the_reservation() {
+    let (_tmp, host, mut r, d, offer) = staging("exit 1");
+    r.session_id = Some("old".into());
+    assert!(
+        host.dispatch(&r, 1, &d, b"test", || panic!("continuation"))
+            .is_err()
+    );
+    r.session_id = None;
+    let result = host.dispatch(&r, 1, &d, b"test", || {
+        let admission = host.store.admit(&r, 1, &[offer]).unwrap();
+        fs::rename(host.root.join("t3.enabled"), host.root.join("t3.disabled")).unwrap();
+        Ok(admission)
+    });
+    assert!(result.is_err());
+    assert!(host.store.unresolved().unwrap().is_empty());
+    assert!(!host.root.join("calls").exists());
+    let a = host
+        .store
+        .inspect("job")
+        .unwrap()
+        .unwrap()
+        .attempts
+        .remove(0);
+    assert_eq!(
+        a.decision.unwrap().observation,
+        Some(Event::ConfirmedNoStart)
+    );
+}
+
+#[test]
+fn github_holds_block_before_reserving() {
+    let (_tmp, host, mut request, _, _) = staging("exit 1");
+    request.consumer = Consumer::Github;
+    let task = Destination::Github {
+        repo: "TogetherWeOwn/test".into(),
+        public_approved: true,
+        revision: "a".repeat(40),
+        checks: vec!["cargo test".into()],
+    };
+    fs::write(host.root.join("github.enabled"), "TogetherWeOwn/test").unwrap();
+    let check = || host.dispatch(&request, 1, &task, b"example", || panic!("queue is held"));
+    assert!(check().is_err());
+    let state = host.home.join("ops/gh-codex-gateway/state");
+    fs::create_dir_all(&state).unwrap();
+    fs::write(state.join("passes-on"), "").unwrap();
+    fs::write(state.join("queue-hold.json"), r#"{"until":4102444800}"#).unwrap();
+    assert!(check().is_err());
+    fs::write(state.join("queue-hold.json"), "{}").unwrap();
+    assert!(check().is_err());
+    fs::write(state.join("queue-hold.json"), r#"{"until":1}"#).unwrap();
+    fs::write(state.join("passes-stopped"), "").unwrap();
+    assert!(check().is_err());
+}
