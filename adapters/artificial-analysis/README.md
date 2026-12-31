@@ -12,7 +12,7 @@ cargo test --locked --manifest-path adapters/artificial-analysis/Cargo.toml --al
 
 ## Import a private cache
 
-Use `--cache DIRECTORY MAPPING.json` for the model-pace layout. This reads
+Use `--cache DIRECTORY MAPPING.json` for a saved cache. This reads
 `aa.json` and the recognized `aa-*.json` media files that are present.
 The language cache combines model list pages and can retain the final page's
 pagination header. The adapter indexes its entire `data` array. The media
@@ -29,7 +29,7 @@ command succeeds.
 umask 077
 report=$(mktemp "$HOME/.local/state/aa-evidence.XXXXXXXX")
 cargo run --locked --offline --quiet --manifest-path adapters/artificial-analysis/Cargo.toml -- \
-  --cache "$HOME/.local/state/model-pace" /path/to/private/mapping.json > "$report"
+  --cache "/path/to/private/cache" /path/to/private/mapping.json > "$report"
 ```
 
 The cache mapping file has `extract_version`, `mapping_version` and `mappings`
