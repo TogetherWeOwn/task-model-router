@@ -1,6 +1,21 @@
 use super::*;
 use router_dispatch_state::{Capacity, Offer, Pool, Window, WindowUsage};
 
+impl Host {
+    fn dispatch(
+        &self,
+        request: &Request,
+        n: u8,
+        destination: &Destination,
+        brief: &[u8],
+        admit: impl FnOnce() -> Result<Admission>,
+    ) -> Result<ResultOfLaunch> {
+        self.dispatch_checked(request, n, destination, brief, || {
+            Ok((admit()?, |_: &Target| Ok(())))
+        })
+    }
+}
+
 fn staging(script: &str) -> (tempfile::TempDir, Host, Request, Destination, Offer) {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join(".local/state/task-model-router");
@@ -290,4 +305,46 @@ fn operator_pause_interrupts_delayed_admission_before_spawn() {
     assert!(!host.root.join("calls").exists());
     assert!(host.store.unresolved().unwrap().is_empty());
     assert!(Host::open(host.home.clone()).unwrap().check(&dest).is_err());
+}
+
+#[test]
+fn recovered_identity_and_reply_must_agree_in_either_order_across_restart() {
+    for projection_first in [false, true] {
+        for (thread, run, compatible) in [
+            ("t", Some("run-one"), true),
+            ("t", None, true),
+            ("other", None, false),
+            ("t", Some("run-two"), false),
+        ] {
+            let (_tmp, host, _, _, _) = staging("exit 1");
+            let reply = Receipt::T3 {
+                thread_id: thread.into(),
+                run_id: run.map(String::from),
+            };
+            let proof = Receipt::T3 {
+                thread_id: "t".into(),
+                run_id: Some("run-one".into()),
+            };
+            let issue = |host: &Host, projection| {
+                let _guard = host.guard().unwrap();
+                if projection {
+                    host.commit_receipt("test", &proof, ReceiptSource::Projection)
+                } else {
+                    host.commit_receipt("test", &reply, ReceiptSource::Launcher)
+                }
+            };
+            issue(&host, projection_first).unwrap();
+            let reopened = Host::open(host.home.clone()).unwrap();
+            for _ in 0..2 {
+                assert_eq!(issue(&reopened, !projection_first).is_ok(), compatible);
+                assert_eq!(host.root.join("routing.hold").exists(), !compatible);
+            }
+            for (file, expected) in [("test.verified", proof), ("test.json", reply)] {
+                assert_eq!(
+                    operation::read::<Receipt>(host.root.join(file)).unwrap(),
+                    expected
+                );
+            }
+        }
+    }
 }

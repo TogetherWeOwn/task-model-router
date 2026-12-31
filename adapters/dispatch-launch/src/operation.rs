@@ -35,9 +35,13 @@ pub(super) fn read<T: DeserializeOwned>(path: PathBuf) -> Result<T> {
         .map_err(|_| "invalid operator input")
 }
 
-fn sqlite(path: PathBuf) -> Result<Connection> {
+fn sqlite(path: PathBuf, immediate: bool) -> Result<Connection> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|_| "T3 state unavailable")?;
+    if immediate {
+        db.busy_timeout(std::time::Duration::ZERO)
+            .map_err(|_| "T3 lock status unavailable")?;
+    }
     db.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA query_only = ON;")
         .map_err(|_| "T3 projection unsupported")?;
     Ok(db)
@@ -57,7 +61,7 @@ impl Host {
         self.home.join(".t3/userdata")
     }
 
-    pub(super) fn guard_overrides(&self, project: &str) -> Result<()> {
+    pub(super) fn guard_overrides(&self, project: &str, immediate: bool) -> Result<()> {
         let dir = self.t3_dir();
         let settings: Settings = read(dir.join("settings.json"))?;
         let project_override = settings
@@ -69,7 +73,7 @@ impl Host {
         if project_override || settings.fallback_model_selection.is_some() {
             return Err("preserve T3 project override or fallback");
         }
-        let db = sqlite(dir.join("statev2.sqlite"))?;
+        let db = sqlite(dir.join("statev2.sqlite"), immediate)?;
         let free: bool = db
             .query_row(
                 "SELECT default_model_selection_json IS NULL FROM projection_projects
@@ -90,7 +94,7 @@ impl Host {
         }
         let inventory_path = self.root.join(match destination {
             Destination::T3 { project } => {
-                self.guard_overrides(project)?;
+                self.guard_overrides(project, false)?;
                 "t3.inventory.json"
             }
             Destination::Github {
@@ -157,7 +161,13 @@ impl Host {
                 &target.model,
                 &target.effort,
             )?;
-        } else {
+        }
+        if fs::read_to_string(self.root.join("report.json")).map_err(|_| "report unavailable")?
+            != inputs.report
+        {
+            return Err("routing authority changed after reservation");
+        }
+        if inputs.gaps.is_none() {
             let next = self.capture(inputs.usage.max_age_seconds)?;
             if next.capture_started_at_us < inputs.usage.captured_at_us
                 || !same_rotation(&inputs.usage, &next)
@@ -167,9 +177,6 @@ impl Host {
         }
         if fs::read(&inputs.inventory_path).map_err(|_| "inventory unavailable")?
             != inputs.inventory_bytes
-            || fs::read_to_string(self.root.join("report.json"))
-                .map_err(|_| "report unavailable")?
-                != inputs.report
         {
             return Err("routing authority changed after reservation");
         }
@@ -190,7 +197,7 @@ impl Host {
         let n = task.attempt;
         let mut ranking = None;
         let mut gaps = None;
-        let result = self.dispatch(request, n, &destination, brief, || {
+        let result = self.dispatch_checked(request, n, &destination, brief, || {
             // Capture after acquiring the launcher lock. Another assignment
             // may have started while this client waited.
             if let Destination::T3 { project } = &destination
@@ -224,21 +231,9 @@ impl Host {
             if !matches!(admission, Admission::Existing(_)) {
                 ranking = Some(explanation)
             }
-            if let Admission::Created(ref attempt) = admission {
-                let target = &attempt
-                    .decision
-                    .as_ref()
-                    .ok_or("missing decision")?
-                    .offer
-                    .target;
-                if let Err(e) = self.verify_inputs(&inputs, target) {
-                    self.store
-                        .reconcile(&request.id, n, Event::ConfirmedNoStart)
-                        .map_err(|_| "reconcile no-start")?;
-                    return Err(e);
-                }
-            }
-            Ok(admission)
+            Ok((admission, move |target: &Target| {
+                self.verify_inputs(&inputs, target)
+            }))
         })?;
         let (status, receipt) = match result {
             ResultOfLaunch::Existing(_) => ("existing", None),
@@ -294,7 +289,7 @@ impl Host {
             .offer
             .target;
         let path = self.t3_dir().join("statev2.sqlite");
-        let db = sqlite(path.clone())?;
+        let db = sqlite(path.clone(), false)?;
         // A crash after thread creation may leave only the durable claim. Join
         // the first run to its original message before crediting any usage.
         let branch = format!("router/{label}");
@@ -341,23 +336,14 @@ impl Host {
             self.pause_locked("ambiguous T3 assignment")?;
             return Err("ambiguous T3 assignment");
         }
-        let receipt_path = self.root.join(format!("{label}.json"));
-        if receipt_path
-            .try_exists()
-            .map_err(|_| "unreadable receipt")?
-        {
-            let receipt: Receipt = read(receipt_path)?;
-            if !matches!(receipt,Receipt::T3 { thread_id: ref id,ref run_id } if id==&thread_id && run_id.as_ref().is_none_or(|r| r==&first))
-            {
-                self.pause_locked("run identity mismatch")?;
-                return Err("mismatched T3 run");
-            }
-        }
-        let proof = launch_proof::t3(&path, &thread_id, &first)?;
+        // Preserve the unique projection even if usage is still pending.
+        // An opaque thread ID alone cannot distinguish multiple runs.
         let receipt = Receipt::T3 {
-            thread_id,
-            run_id: Some(first),
+            thread_id: thread_id.clone(),
+            run_id: Some(first.clone()),
         };
+        self.commit_receipt(&label, &receipt, ReceiptSource::Projection)?;
+        let proof = launch_proof::t3(&path, &thread_id, &first)?;
         if proof.compare(instance(target.provider).0, &target.model, &target.effort)
             == Verdict::Mismatch
         {

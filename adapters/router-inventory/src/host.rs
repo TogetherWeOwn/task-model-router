@@ -213,7 +213,7 @@ pub fn remote(state: &Path, at: u64) -> Result<u64> {
     Ok(active)
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, PartialEq)]
 #[serde(default)]
 struct Models {
     known: Option<BTreeMap<String, String>>,
@@ -251,7 +251,7 @@ impl Metadata {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, PartialEq)]
 pub struct Slot {
     state: AccountState,
     supplemented: bool,

@@ -229,25 +229,36 @@ pub fn verify_launch(
         .ok_or("missing home")?;
     let paths = usage::LocalPaths::from_env().map_err(|_| "missing usage paths")?;
     let root = home.join(".local/state/task-model-router");
+    // Lookup can wait behind a writer. Read local authority after it finishes.
+    let live = host::catalog(&home)?;
     let key: [u8; 32] = read(&root.join("identity.key"), true)?
         .try_into()
         .map_err(|_| "invalid key")?;
-    let approved =
-        serde_json::from_slice(&read(approved, true)?).map_err(|_| "invalid approved catalog")?;
-    let live = host::catalog(&home)?;
+    let approved_bytes = read(approved, true)?;
+    let approved_pairs =
+        serde_json::from_slice(&approved_bytes).map_err(|_| "invalid approved catalog")?;
     let report =
         String::from_utf8(read(&root.join("report.json"), true)?).map_err(|_| "invalid report")?;
     let (fresh, slots) = host::capture(&paths, &key, &root)?;
     validate_rotation(reserved, &fresh)?;
-    let (pairs, _) = catalog::bind(approved, live, &slots, &report, now()?)?;
-    if slots.values().any(|slot| !slot.gaps.is_empty())
+    let (pairs, _) = catalog::bind(approved_pairs, live, &slots, &report, now()?)?;
+    // Binding may parse a large baseline. Do not retain an earlier
+    // grant across that work or a blocked T3 resource lookup.
+    if local::observe(&home, local::resources(&home)?)?
+        .gap()
+        .is_some()
+    {
+        return Err("launch capacity or pair changed");
+    }
+    let (latest, current_slots) = host::capture(&paths, &key, &root)?;
+    validate_rotation(reserved, &latest)?;
+    if current_slots != slots
+        || slots.values().any(|slot| !slot.gaps.is_empty())
         || !pairs
             .iter()
             .any(|pair| pair["model"] == model && pair["effort"] == effort)
         || host::remote(&paths.state_dir, now()?)? > 0
-        || local::observe(&home, local::resources(&home)?)?
-            .gap()
-            .is_some()
+        || read(approved, true)? != approved_bytes
     {
         return Err("launch capacity or pair changed");
     }

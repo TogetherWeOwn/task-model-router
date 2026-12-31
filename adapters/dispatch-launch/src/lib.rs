@@ -342,6 +342,14 @@ impl Host {
     }
 
     fn check(&self, destination: &Destination) -> Result<()> {
+        self.check_scope(destination)?;
+        if let Destination::T3 { project } = destination {
+            self.guard_overrides(project, false)?;
+        }
+        Ok(())
+    }
+
+    fn check_scope(&self, destination: &Destination) -> Result<()> {
         match fs::symlink_metadata(self.root.join("routing.hold")) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             _ => return Err("routing paused"),
@@ -353,9 +361,6 @@ impl Host {
         let enabled = fs::read_to_string(self.root.join(file)).map_err(|_| "routing disabled")?;
         if enabled.trim() != scope || scope.is_empty() {
             return Err("outside approved scope");
-        }
-        if let Destination::T3 { project } = destination {
-            self.guard_overrides(project)?;
         }
         if matches!(destination, Destination::Github { .. }) {
             let state = self.home.join("ops/gh-codex-gateway/state");
@@ -390,13 +395,13 @@ impl Host {
         Ok(())
     }
 
-    fn dispatch(
+    fn dispatch_checked<V: FnOnce(&Target) -> Result<()>>(
         &self,
         request: &Request,
         n: u8,
         destination: &Destination,
         brief: &[u8],
-        admit: impl FnOnce() -> Result<Admission>,
+        admit: impl FnOnce() -> Result<(Admission, V)>,
     ) -> Result<ResultOfLaunch> {
         if request.session_id.is_some()
             || request.consumer != destination.consumer()
@@ -412,7 +417,8 @@ impl Host {
         let label = key(&request.id, n);
         let marker_path = self.root.join(format!("{label}.started"));
         let digest = brief_digest(std::str::from_utf8(brief).map_err(|_| "invalid brief")?);
-        let created = match admit()? {
+        let (admission, verify) = admit()?;
+        let created = match admission {
             Admission::Existing(a) => {
                 if marker_path.try_exists().map_err(|_| "unreadable claim")? {
                     let claim: Claim = operation::read(marker_path)?;
@@ -460,8 +466,15 @@ impl Host {
             .map_err(|_| "launch claim not durable")?;
         let before_start = || {
             let spec = build(destination, &request.id, n, &decision.offer.target)?;
-            let _spawn = self.lock("spawn.lock")?;
+            // The project lookup can wait behind a writer. Finish that
+            // wait before reading the final quotas, scope and holds.
             self.check(destination)?;
+            verify(&decision.offer.target)?;
+            let _spawn = self.lock("spawn.lock")?;
+            if let Destination::T3 { project } = destination {
+                self.guard_overrides(project, true)?;
+            }
+            self.check_scope(destination)?;
             if SystemTime::now() >= route_plan::launch_before(decision) {
                 return Err("reservation expired");
             }
@@ -498,16 +511,10 @@ impl Host {
             return Err("uncertain launch");
         }
         let receipt = parse_reply(destination, &decision.offer.target, &label, &result.stdout)?;
-        let mut file = File::options()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|_| "receipt write failed")?;
-        serde_json::to_writer(&mut file, &receipt).map_err(|_| "receipt write failed")?;
-        file.sync_all()
-            .and_then(|_| File::open(&self.root)?.sync_all())
-            .map_err(|_| "receipt sync failed")?;
+        // A recovery may have independently identified the first run
+        // while the command was in flight. Serialize both publication paths.
+        let _reply = self.guard()?;
+        self.commit_receipt(&label, &receipt, ReceiptSource::Launcher)?;
         Ok(ResultOfLaunch::Accepted(receipt))
     }
 }
@@ -515,6 +522,8 @@ impl Host {
 #[cfg(test)]
 mod tests;
 
+mod receipt;
+use receipt::ReceiptSource;
 mod observer;
 mod operation;
 pub use operation::Assignment;

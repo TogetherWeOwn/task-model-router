@@ -40,7 +40,10 @@ from other binaries into its `ledger` subdirectory.
   evidence blocks dispatch. Examine `gaps` in the preview.
 - Other callers must publish a trusted [inventory](../route-plan/README.md#trusted-inventory)
   as `t3.inventory.json` or `github.inventory.json`. Use a private file and
-  rename it into place after validation. Refresh external work, holds, roster,
+  rename it into place after validation. When publishing operator files,
+  take an exclusive flock on `launcher.lock` in the state directory for the
+  replacement. Never hold that lock when calling the router. For an
+  immediate stop use `pause`. Refresh external work, holds, roster,
   model availability and all window observations before dispatch. Preserve
   the time of each observation. Never renew a timestamp by copying old data.
 - The service account needs the installed T3 CLI and access to its local
@@ -119,8 +122,12 @@ router="$state/releases/$version"
 Preview checks the current inputs. Admission also checks existing holds and
 overlapping work under the shared lock. Treat the committed target in the
 record as authoritative. The ranking lists the eligible pairs and blockers.
-Both inventory modes recheck their authority after reservation. A cut
-before process creation records a confirmed no-start. Only a newly created
+Both inventory modes recheck capacity after the potentially blocking
+project lookup. The final project read refuses lock contention. The launcher
+checks the enabled scope, holds and deadline immediately before spawning.
+A detected withdrawal records a confirmed no-start. External providers do
+not share the launch lock. Changes after the final reads still require
+reconciliation. Only a newly created
 reservation can start a process. A repeated request can
 return the original record. It cannot grant a second start.
 
@@ -156,8 +163,11 @@ operator reconciliation under the [store contract](../dispatch-state/README.md).
 The durable claim binds the attempt to its destination and the digest of
 the trimmed brief. T3 reconciliation checks the project, worktree branch,
 creation time, first run and its exact user message. It can recover a lost
-acceptance reply from that unique match. A conflicting receipt or message
-pauses routing. The command then reads independent
+acceptance reply from that unique match. The recovered thread and run
+are stored together in a private `.verified` file before releasing the
+reservation. The launcher's `.json` receipt is retained separately, even
+if it arrives after recovery. A conflicting thread, run or message pauses
+routing. Preserve both records for investigation. The command then reads independent
 [execution evidence](../launch-proof/README.md) and compares it with the
 reservation. Only a confirmed completed turn records a successful execution
 and measured tokens. This outcome describes execution. Quality and independent

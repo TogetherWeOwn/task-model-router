@@ -17,6 +17,13 @@ fn quota_or_ceiling_cut_while_waiting_for_the_ledger_prevents_launch() {
     run_assignment(Some("ceiling"));
 }
 
+#[test]
+fn withdrawal_during_project_lookup_prevents_launch() {
+    for case in ["late-quota", "late-ceiling", "late-scope", "late-hold"] {
+        run_assignment(Some(case));
+    }
+}
+
 fn run_assignment(cut: Option<&str>) {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();
@@ -171,21 +178,51 @@ printf '%s\n' '{"threadId":"mcp:thread","runId":"run:one"}'
             assert!(pending.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline);
             std::thread::yield_now();
         }
-        let file = if kind == "quota" {
-            home.join("state/codex/b.json")
-        } else {
-            root.join("t3.inventory.json")
-        };
-        let mut changed: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-        if kind == "quota" {
-            changed["windows"]["secondary"]["used"] = json!(1.0);
-        } else {
-            changed["pools"][0]["ceiling"] = json!(0);
+        let delayed = kind.starts_with("late-");
+        if delayed {
+            db.execute_batch("BEGIN EXCLUSIVE").unwrap();
+            lock.unlock().unwrap();
+            while !fs::read_dir(&root).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext == "started")
+            }) {
+                assert!(
+                    pending.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline
+                );
+                std::thread::yield_now();
+            }
+            assert!(!home.join("args").exists());
         }
+        let (file, contents) = match kind {
+            "late-scope" => (root.join("t3.enabled"), "other".to_string()),
+            "late-hold" => (root.join("routing.hold"), "manual".to_string()),
+            _ => {
+                let quota = kind.ends_with("quota");
+                let file = if quota {
+                    home.join("state/codex/b.json")
+                } else {
+                    root.join("t3.inventory.json")
+                };
+                let mut changed: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+                if quota {
+                    changed["windows"]["secondary"]["used"] = json!(1.0);
+                } else {
+                    changed["pools"][0]["ceiling"] = json!(0);
+                }
+                (file, changed.to_string())
+            }
+        };
         let next = file.with_extension("next");
-        fs::write(&next, changed.to_string()).unwrap();
+        fs::write(&next, contents).unwrap();
         fs::rename(&next, &file).unwrap();
-        lock.unlock().unwrap();
+        if delayed {
+            db.execute_batch("COMMIT").unwrap();
+        } else {
+            lock.unlock().unwrap();
+        }
         let out = pending.wait_with_output().unwrap();
         assert!(!out.status.success());
         assert!(!home.join("args").exists());
@@ -243,6 +280,9 @@ printf '%s\n' '{"threadId":"mcp:thread","runId":"run:one"}'
     let receipt = root.join(format!("{}.json", branch.strip_prefix("router/").unwrap()));
     fs::rename(&receipt, receipt.with_extension("lost")).unwrap();
     assert_eq!(call(&resolve, true), observed);
+    let recovered: Value =
+        serde_json::from_slice(&fs::read(receipt.with_extension("verified")).unwrap()).unwrap();
+    assert_eq!(recovered, observed["receipt"]);
     assert_eq!(observed["proof"]["verdict"], "model_confirmed");
     assert!(observed["proof"]["observed_effort"].is_null());
     assert_eq!(call(&resolve, true), observed);
