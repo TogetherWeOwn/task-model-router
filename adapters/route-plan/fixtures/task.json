@@ -1,0 +1,11 @@
+{
+  "attempt": 1,
+  "request": {
+    "id": "review-42",
+    "consumer": "t3",
+    "task_class": "review",
+    "required_capabilities": ["tools"],
+    "pin": {"effort": "xhigh"},
+    "ttl_seconds": 300
+  }
+}

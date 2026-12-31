@@ -451,7 +451,12 @@ fn worker() {
     if mode == "short" {
         r.ttl_seconds = 1;
     }
-    exit(match store.admit(&r, 1, &[offer(Pool::Codex)]) {
+    let candidate = if mode == "signed-out" {
+        absent(now() - 3)
+    } else {
+        offer(Pool::Codex)
+    };
+    exit(match store.admit(&r, 1, &[candidate]) {
         Ok(Admission::Created(_)) => 41,
         Ok(Admission::Deferred(_)) => 42,
         Ok(Admission::Existing(_)) => 43,
@@ -1192,4 +1197,174 @@ fn missing_launch_settings_cannot_narrow_the_stop_to_the_reservation() {
             create(&store, "other", &[other]);
         }
     }
+}
+
+const SLOT: &str = "0123456789abcdef0123456789abcdef";
+
+fn rotation(at: u64) -> Offer {
+    let mut o = offer(Pool::Codex);
+    o.capacity.source_id = "rotation.codex".into();
+    o.capacity.observed_at = at;
+    for w in &mut o.capacity.windows {
+        w.observed_at = at;
+        w.reset_at = at + 3600;
+    }
+    o.capacity.ceiling = 3;
+    o
+}
+
+fn absent(at: u64) -> Offer {
+    let mut o = rotation(at);
+    o.capacity.require_codex_sign_out(SLOT, at, at);
+    o
+}
+
+#[test]
+fn sign_out_does_not_clear_a_meter_or_change_the_scope_of_an_active_launch() {
+    let (dir, store) = fixture();
+    let at = now() - 15;
+    let meter = format!("{SLOT}.weekly");
+    let full = with_meter(rotation(at), &meter, 1, 1);
+    create(&store, "prior", &[full]);
+    let out = absent(at + 1);
+    create(&store, "during", &[out]);
+    let store = Store::open(dir.path()).unwrap();
+    let returned = with_meter(rotation(at + 2), &meter, 1, 1);
+    blocked(&store, "old-hold", &returned, Block::Full);
+    store
+        .reconcile("prior", 1, Event::ConfirmedNoStart)
+        .unwrap();
+    // Only the pre-sign-out attempt could spend this slot's units.
+    let store = Store::open(dir.path()).unwrap();
+    create(&store, "after", std::slice::from_ref(&returned));
+    store
+        .reconcile("after", 1, Event::ConfirmedNoStart)
+        .unwrap();
+    store
+        .reconcile(
+            "during",
+            1,
+            Event::Stopped {
+                actual: Actual {
+                    run_id: "run".into(),
+                    provider: Some(Provider::Codex),
+                    model: Some("sample".into()),
+                    effort: None,
+                },
+                outcome: Outcome::Success,
+                usage: None,
+            },
+        )
+        .unwrap();
+    create(&Store::open(dir.path()).unwrap(), "later", &[returned]);
+}
+
+#[test]
+fn sign_out_preserves_cumulative_exhaustion_and_published_cuts() {
+    let (dir, store) = fixture();
+    let at = now() - 15;
+    let name = format!("{SLOT}.weekly");
+    let mut exhausted = with_meter(rotation(at), &name, 1, 1);
+    if let WindowUsage::Metered { used, .. } = &mut exhausted.capacity.windows[2].usage {
+        *used = 1;
+    }
+    store.observe(&exhausted.capacity).unwrap();
+    let mut cut = absent(at + 2);
+    cut.capacity.ceiling = 0;
+    store.observe(&cut.capacity).unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    blocked(&store, "obsolete", &absent(at + 1), Block::Rollback);
+    blocked(&store, "cut", &cut, Block::Full);
+    create(&store, "good", &[absent(at + 3)]);
+    let mut lower = with_meter(rotation(at + 4), &name, 1, 1);
+    lower.capacity.windows[2].reset_at = exhausted.capacity.windows[2].reset_at;
+    blocked(&store, "reset-usage", &lower, Block::Rollback);
+    blocked(&store, "omitted", &rotation(at + 5), Block::Rollback);
+    let mut current = rotation(at + 6);
+    let mut meter = exhausted.capacity.windows.pop().unwrap();
+    meter.observed_at = at + 6;
+    current.capacity.required_windows.push(name);
+    current.capacity.windows.push(meter);
+    blocked(&store, "still-empty", &current, Block::Exhausted);
+}
+
+#[test]
+fn signed_out_scope_is_exact_and_cannot_hide_a_different_slot() {
+    let (_dir, store) = fixture();
+    let at = now() - 15;
+    let full = with_meter(rotation(at), &format!("{SLOT}.meter"), 2, 1);
+    store.observe(&full.capacity).unwrap();
+    let mut other = rotation(at + 1);
+    other
+        .capacity
+        .require_codex_sign_out("1123456789abcdef0123456789abcdef", at, at + 1);
+    blocked(&store, "wrong", &other, Block::Rollback);
+    let mut overlap = full;
+    overlap.capacity.require_codex_sign_out(SLOT, at, at);
+    assert!(matches!(
+        store.observe(&overlap.capacity),
+        Err(Error::InvalidInput)
+    ));
+    let mut generic = offer(Pool::Codex);
+    generic.capacity.require_codex_sign_out(SLOT, at, at);
+    assert!(matches!(
+        store.observe(&generic.capacity),
+        Err(Error::InvalidInput)
+    ));
+    let mut invalid = rotation(at);
+    invalid.capacity.require_codex_sign_out("short", at, at);
+    assert!(matches!(
+        store.observe(&invalid.capacity),
+        Err(Error::InvalidInput)
+    ));
+    let mut missing = absent(at + 2);
+    missing.capacity.required_windows.pop();
+    blocked(&store, "stripped", &missing, Block::Rollback);
+}
+
+#[test]
+fn interrupted_sign_out_survives_recovery_without_launching_or_losing_the_barrier() {
+    let (dir, store) = fixture();
+    let at = now() - 15;
+    let name = format!("{SLOT}.weekly");
+    let full = with_meter(rotation(at), &name, 2, 1);
+    store.observe(&full.capacity).unwrap();
+    let lock = hold_ledger(&dir);
+    let mut process = child(&dir, "signed-out", "interrupted");
+    wait_for_intent(&dir);
+    process.kill().unwrap();
+    process.wait().unwrap();
+    drop(lock);
+    let store = Store::open(dir.path()).unwrap();
+    let saved = store.inspect("interrupted").unwrap().unwrap();
+    assert_eq!(saved.attempts[0].skipped, [Block::Interrupted]);
+    assert!(matches!(
+        store.admit(&request("interrupted"), 1, &[]),
+        Ok(Admission::Existing(_))
+    ));
+    assert!(store.unresolved().unwrap().is_empty());
+    let mut stale = with_meter(rotation(now()), &name, 2, 1);
+    stale.capacity.windows[2].observed_at = at;
+    stale.capacity.windows[2].reset_at = at + 3600;
+    blocked(&store, "stale", &stale, Block::Rollback);
+    create(&store, "healthy", &[absent(now())]);
+}
+
+#[test]
+fn a_delayed_sign_out_requires_current_status_and_never_waives_the_only_window() {
+    let (_dir, store) = fixture();
+    let mut stale = rotation(now());
+    stale
+        .capacity
+        .require_codex_sign_out(SLOT, now() - 121, now());
+    blocked(&store, "stale", &stale, Block::Stale);
+    let mut only = absent(now());
+    only.capacity.windows.clear();
+    only.capacity.required_windows.drain(..2);
+    blocked(&store, "none", &only, Block::MissingWindow);
+    let future = absent(now() + 60);
+    assert!(matches!(
+        store.observe(&future.capacity),
+        Err(Error::InvalidInput)
+    ));
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::rotation::SignOut;
 use reservations::{Choice, ReservedCount};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, UNIX_EPOCH};
@@ -14,9 +15,11 @@ fn token(s: &str, max: usize) -> bool {
 }
 
 fn codes(values: &[String]) -> bool {
-    values.len() <= 16
-        && values.iter().all(|s| token(s, 64))
-        && values.iter().collect::<BTreeSet<_>>().len() == values.len()
+    distinct(values) && values.iter().all(|s| token(s, 64))
+}
+
+fn distinct(values: &[String]) -> bool {
+    values.len() <= 16 && values.iter().collect::<BTreeSet<_>>().len() == values.len()
 }
 
 impl Pin {
@@ -118,7 +121,7 @@ impl Capacity {
     }
 
     fn applies(&self, name: &str) -> bool {
-        applies(self.family(), name)
+        applies(self.family(), name) && !self.excludes_slot(name)
     }
 
     pub(crate) fn valid(&self) -> bool {
@@ -127,7 +130,12 @@ impl Capacity {
             && self
                 .rotation_family()
                 .is_none_or(|f| CLAUDE_FAMILIES.contains(&f))
-            && codes(&self.required_windows)
+            && distinct(&self.required_windows)
+            && self.valid_sign_outs()
+            && self
+                .required_windows
+                .iter()
+                .all(|s| token(s, 64) || SignOut::parse(s).is_some())
             && self.required_windows.iter().all(|name| self.applies(name))
             && self.windows.len() <= 16
             && self.windows.iter().all(|w| {
@@ -148,6 +156,12 @@ impl Capacity {
             Ok(())
         };
         fresh(self.observed_at)?;
+        if self.future_sign_out(now) {
+            return Err(Block::Future);
+        }
+        if let Some(at) = self.oldest_sign_out() {
+            fresh(at)?;
+        }
         for w in &self.windows {
             fresh(w.observed_at)?;
             if w.reset_at <= now {
@@ -268,20 +282,19 @@ pub(crate) fn validate(request: &Request, offers: &[Offer]) -> Result<(), Error>
 #[derive(Default)]
 struct AccountUsage<'a> {
     active: Vec<&'a Capacity>,
-    last_stop: BTreeMap<Option<&'a str>, u64>,
+    stops: Vec<(&'a Capacity, u64)>,
+    uncertain_stop: Option<u64>,
 }
 
-impl<'a> AccountUsage<'a> {
-    fn stop(&mut self, family: Option<&'a str>, at: u64) {
-        let last = self.last_stop.entry(family).or_default();
-        *last = (*last).max(at);
-    }
-
+impl AccountUsage<'_> {
     fn held_units(&self, window: &Window) -> Result<u64, Block> {
         if self
-            .last_stop
-            .iter()
-            .any(|(family, &at)| window.observed_at <= at && applies(*family, &window.name))
+            .uncertain_stop
+            .is_some_and(|at| window.observed_at <= at)
+            || self
+                .stops
+                .iter()
+                .any(|(scope, at)| window.observed_at <= *at && scope.applies(&window.name))
         {
             return Err(Block::Stale);
         }
@@ -326,7 +339,7 @@ pub(crate) struct Observations {
 
 impl Observations {
     pub(crate) fn observe(&mut self, c: &Capacity, now: u64) {
-        if c.observed_at > now {
+        if c.observed_at > now || c.future_sign_out(now) {
             return;
         }
         let prior = self.latest.entry(c.key()).or_insert_with(|| Account {
@@ -349,7 +362,7 @@ impl Observations {
                     .unavailable
                     .insert(c.family().unwrap_or_default().into());
             }
-            prior.required.extend(c.required_windows.iter().cloned());
+            c.remember_requirements(&mut prior.required, &prior.windows, now);
         }
         for w in c.windows.iter().filter(|w| w.observed_at <= now) {
             let Some(old) = prior.windows.get_mut(&w.name) else {
@@ -376,15 +389,18 @@ impl Observations {
 
     fn check(&self, c: &Capacity, now: u64, usage: &AccountUsage) -> Result<(), Block> {
         c.check_time(now)?;
-        if c.required_windows.is_empty()
-            || c.required_windows
-                .iter()
-                .any(|name| !c.windows.iter().any(|w| &w.name == name))
+        if c.required_windows
+            .iter()
+            .all(|s| SignOut::parse(s).is_some())
+            || c.required_windows.iter().any(|name| {
+                SignOut::parse(name).is_none() && !c.windows.iter().any(|w| &w.name == name)
+            })
         {
             return Err(Block::MissingWindow);
         }
         let prior = self.latest.get(&c.key()).ok_or(Block::Future)?;
         if prior.observed_at != c.observed_at
+            || !c.sign_outs_current(&prior.required, &prior.windows)
             || prior.ceiling != c.ceiling
             || prior.max_age_seconds != c.max_age_seconds
             || (c.available
@@ -393,7 +409,10 @@ impl Observations {
             || prior
                 .required
                 .iter()
-                .any(|name| c.applies(name) && !c.required_windows.contains(name))
+                .any(|name| match SignOut::parse(name) {
+                    Some(out) => !out.satisfied(c),
+                    None => c.applies(name) && !c.required_windows.contains(name),
+                })
             || prior
                 .windows
                 .values()
@@ -453,7 +472,7 @@ impl Observations {
                         .duration_since(UNIX_EPOCH)
                         .map_err(|_| reservations::Error::Corrupt)?
                         .as_secs();
-                    account.stop(capacity.family(), at);
+                    account.stops.push((capacity, at));
                     let target = &decision.offer.target;
                     if actual.provider != Some(target.provider)
                         || actual.model.as_ref() != Some(&target.model)
@@ -492,7 +511,7 @@ impl Observations {
             let account = usage.entry(pool.clone()).or_default();
             for (provider, &at) in &uncertain_stops {
                 if provider.is_none_or(|p| p == offer.target.provider) {
-                    account.stop(None, at);
+                    account.uncertain_stop = account.uncertain_stop.max(Some(at));
                 }
             }
             if let Err(block) = self.check(c, seconds, account) {

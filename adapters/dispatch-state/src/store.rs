@@ -275,7 +275,10 @@ impl Store {
         }
         let mut locked = self.lock()?;
         let now = seconds(SystemTime::now())?;
-        if capacity.observed_at > now || capacity.windows.iter().any(|w| w.observed_at > now) {
+        if capacity.observed_at > now
+            || capacity.future_sign_out(now)
+            || capacity.windows.iter().any(|w| w.observed_at > now)
+        {
             return Err(Error::InvalidInput);
         }
         locked.journal.observations.observe(capacity, now);

@@ -474,7 +474,29 @@ fn account_state(
     if cache.disabled_at.is_some() {
         return AccountState::ProviderDisabled;
     }
-    if cache.signed_out_at.is_some() {
+    if let Some(out) = cache.signed_out_at {
+        // The wrapper retains the previous usage windows at sign-out.
+        // Validate the sign-out record itself before excluding a Codex slot.
+        if account.harness == Harness::Codex {
+            let Some(stamp) = cache.as_of else {
+                return AccountState::Unverified;
+            };
+            if stamp > age.at_us || cache.updated_at > now || out > now {
+                return AccountState::Future;
+            }
+            // The last usage check can precede the sign-out. Keep its
+            // original age as the deadline and never credit its allowance.
+            if out == 0
+                || cache.updated_at == 0
+                || cache.signed_in_at > Some(out)
+                || cache.unsure_since >= Some(stamp)
+            {
+                return AccountState::Unverified;
+            }
+            if stamp < age.oldest_us {
+                return AccountState::Stale;
+            }
+        }
         return AccountState::SignedOut;
     }
     if cache.unpaid.is_some() {
