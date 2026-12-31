@@ -28,8 +28,8 @@ checks the supplied choice without running the selector.
   copies both files byte for byte, including the original evidence versions.
   Reuse both IDs for repeated delivery. Give a new attempt on the same
   assignment a new attempt ID. Every attempt must supply the same bytes.
-- Use nonempty IDs made of ASCII letters, digits, dots, underscores or
-  hyphens. The names `.` and `..` are reserved. Attempt IDs are local to
+- Use IDs of 1 through 255 bytes made of ASCII letters, digits, dots,
+  underscores or hyphens. The names `.` and `..` are reserved. Attempt IDs are local to
   each assignment. Use UTF-8 paths without tabs or line breaks.
 - `finish DIR ASSIGNMENT ATTEMPT success|failure|incomplete` requires a
   registered attempt and a selected decision. Use `incomplete` for an

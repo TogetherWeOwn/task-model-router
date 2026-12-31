@@ -461,6 +461,17 @@ third-party window hour {stamp} {reset} 1 0 0
         ),
     )
     .unwrap();
+    let spawn = |ledger: &str, id: &str| {
+        Command::new(env!("CARGO_BIN_EXE_choose"))
+            .current_dir(&path)
+            .env_clear()
+            .args(["--reserve", ledger, id, "60", "60", "quotas"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
     let race = |same: bool| {
         let mut children: Vec<_> = (0..10)
             .map(|i| {
@@ -469,15 +480,7 @@ third-party window hour {stamp} {reset} 1 0 0
                 } else {
                     format!("job{i}")
                 };
-                Command::new(env!("CARGO_BIN_EXE_choose"))
-                    .current_dir(&path)
-                    .env_clear()
-                    .args(["--reserve", "ledger", &id, "60", "60", "quotas"])
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()
-                    .unwrap()
+                spawn("ledger", &id)
             })
             .collect();
         for child in &mut children {
@@ -523,5 +526,23 @@ third-party window hour {stamp} {reset} 1 0 0
     let ledger = Ledger::open(path.join("ledger")).unwrap();
     assert_eq!(active(&ledger, Gemini), 1);
     assert_eq!(active(&ledger, ThirdParty), 1);
+
+    let reserve = |length| {
+        let mut child = spawn("id-boundary", &"x".repeat(length));
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let rejected = reserve(256);
+    assert_eq!(rejected.status.code(), Some(1), "{rejected:?}");
+    assert!(rejected.stdout.is_empty());
+    assert!(!path.join("id-boundary").exists());
+    let accepted = reserve(255);
+    assert!(accepted.status.success(), "{accepted:?}");
+    assert!(String::from_utf8_lossy(&accepted.stdout).contains("\"status\":\"created\""));
     fs::remove_dir_all(path).unwrap();
 }

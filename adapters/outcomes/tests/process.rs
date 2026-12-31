@@ -333,6 +333,37 @@ fn record_accepts_255_byte_ids_in_absent_empty_and_populated_stores() {
 }
 
 #[test]
+fn rejected_status_and_finish_do_not_create_or_change_a_store() {
+    let empty = Store::new();
+    let absent = empty.0.join("absent");
+    let registered = Store::new();
+    registered.ok(&["record", "job", "a", INPUT, BASELINE]);
+    let oversized = "x".repeat(256);
+
+    for root in [&absent, &empty.0, &registered.0] {
+        let before = root.exists().then(|| contents(root));
+        for (assignment, attempt) in [
+            (oversized.as_str(), "a"),
+            ("job", oversized.as_str()),
+            ("unknown", "a"),
+            ("job", "unknown"),
+        ] {
+            for command in ["status", "finish"] {
+                let mut child = Command::new(BIN);
+                child.arg(command).arg(root).args([assignment, attempt]);
+                if command == "finish" {
+                    child.arg("success");
+                }
+                let output = child.output().unwrap();
+                assert_eq!(output.status.code(), Some(1), "{output:?}");
+                assert!(output.stdout.is_empty());
+                assert_eq!(root.exists().then(|| contents(root)), before);
+            }
+        }
+    }
+}
+
+#[test]
 fn concurrent_conflicting_records_publish_only_the_winning_pair() {
     let store = Store::new();
     let a = ["record", "job", "a", INPUT, BASELINE];
