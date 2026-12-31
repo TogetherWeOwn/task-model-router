@@ -2,7 +2,10 @@
 
 Run the reader locally as the operator with read access to the existing SQLite
 databases. Use identifiers from the original assignment receipt. Never copy a
-live database, its WAL or its credentials into a checkout or CI.
+live database, its WAL or its credentials into a checkout or CI. SQLite can
+create or update WAL and shared-memory sidecar files in the database directory
+even for a read-only connection. The reader needs normal locking and a current
+view of the WAL. Keep the directory private.
 
 ```sh
 launch-proof t3 "$T3_DB" "$THREAD_ID" "$RUN_ID"

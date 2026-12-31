@@ -168,13 +168,15 @@ pub fn t3(path: &Path, thread: &str, run: &str) -> Result<Evidence> {
 const GITHUB: &str = "
     SELECT json_extract(CAST(job AS TEXT), '$.harness', '$.model', '$.reasoning_effort', '$.state')
     FROM attempts WHERE id=?1 AND json_extract(CAST(job AS TEXT), '$.job_identity')=?1
-        AND json_extract(CAST(job AS TEXT), '$.task')=?2";
+        AND json_extract(CAST(job AS TEXT), '$.task')=?2
+        AND 1=(SELECT count(*) FROM (SELECT 1 FROM attempts
+            WHERE json_extract(CAST(job AS TEXT), '$.task')=?2 LIMIT 2))";
 
 pub fn github(path: &Path, task: &str, attempt: &str) -> Result<Evidence> {
     let db = open(path)?;
     let data: String = db
         .query_row(GITHUB, params![attempt, task], |r| r.get(0))
-        .map_err(|_| "unknown GitHub attempt or unsupported schema")?;
+        .map_err(|_| "unknown or ambiguous GitHub attempt or unsupported schema")?;
     let data: Value = serde_json::from_str(&data).map_err(|_| "invalid GitHub projection")?;
     Ok(Evidence {
         provider: token(&data[0])?,
