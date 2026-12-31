@@ -325,3 +325,65 @@ fn codex_secondary_constrains_the_same_account_and_sign_in_invalidates_old_usage
             .all(|w| w.state == WindowState::Unverified)
     );
 }
+
+#[test]
+fn a_partial_update_cannot_revalidate_quota_from_before_account_invalidation() {
+    for invalidation in [
+        json!({"unsure_since": (NOW - 12) * SECOND}),
+        json!({"unsure_since": (NOW - 12) * SECOND + 900_000}),
+        json!({"signed_in_at": NOW - 12}),
+    ] {
+        let mut record = json!({
+            "as_of": (NOW - 5) * SECOND,
+            "updated_at": NOW - 5,
+            "windows": {
+                "primary": {"used": 0.1, "resets_at": NOW + 17_940, "minutes": 300, "observed_at": NOW - 5},
+                "secondary": {"used": 0.8, "resets_at": NOW + 604_680, "minutes": 10_080, "observed_at": NOW - 12},
+            }
+        });
+        record
+            .as_object_mut()
+            .unwrap()
+            .extend(invalidation.as_object().unwrap().clone());
+
+        let partial = run(Harness::Codex, record.to_string().as_bytes());
+        let pool = &partial.statuses[0];
+        assert_eq!(pool.account_state, AccountState::Available);
+        assert_eq!(pool.windows[0].state, WindowState::Fresh);
+        assert_eq!(pool.windows[1].state, WindowState::Unverified);
+        assert_eq!(pool.shared.state, AssessmentState::UnusableWindow);
+        assert_eq!(pool.shared.remaining_fraction, None);
+
+        record["windows"]["secondary"]
+            .as_object_mut()
+            .unwrap()
+            .remove("observed_at");
+        let legacy = run(Harness::Codex, record.to_string().as_bytes());
+        assert_eq!(legacy.statuses[0].windows[1].state, WindowState::Unverified);
+
+        record["windows"]["secondary"]["observed_at"] = json!(NOW - 11);
+        let full = run(Harness::Codex, record.to_string().as_bytes());
+        assert_eq!(full.statuses[0].shared.state, AssessmentState::Ready);
+    }
+}
+
+#[test]
+fn unpaid_cache_requires_the_producers_object_shape() {
+    for value in [
+        json!(false),
+        json!([3600, NOW + 600]),
+        json!({}),
+        json!({"wait": "3600", "until": NOW + 600}),
+    ] {
+        let bytes = json!({"windows": {}, "unpaid": value}).to_string();
+        let account = capture(Harness::Codex, "slot", Some(bytes.as_bytes()));
+        assert_eq!(
+            normalize(&[account], CAPTURE, 600, &KEY),
+            Err(Error::InvalidCache)
+        );
+    }
+
+    let bytes = json!({"windows": {}, "unpaid": {"wait": 3600, "until": NOW + 600}}).to_string();
+    let snapshot = run(Harness::Codex, bytes.as_bytes());
+    assert_eq!(snapshot.statuses[0].account_state, AccountState::Unpaid);
+}

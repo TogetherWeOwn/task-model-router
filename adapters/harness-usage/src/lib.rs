@@ -228,7 +228,18 @@ struct CachedAccount {
     as_of: Option<u64>,
     updated_at: u64,
     disabled_by_user: bool,
-    unpaid: Option<serde::de::IgnoredAny>,
+    unpaid: Option<CachedUnpaid>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CachedUnpaid {
+    Entry {
+        #[serde(rename = "wait")]
+        _wait: i64,
+        #[serde(rename = "until")]
+        _until: i64,
+    },
 }
 
 #[derive(Deserialize)]
@@ -588,8 +599,8 @@ fn window_state(
         return WindowState::ClockSkew;
     }
     if cache.updated_at == 0
-        || cache.unsure_since >= Some(as_of)
-        || cache.signed_in_at > lower_bound
+        || cache.unsure_since >= Some(as_of.min(observed_us))
+        || cache.signed_in_at >= lower_bound
     {
         return WindowState::Unverified;
     }
