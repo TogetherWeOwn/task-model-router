@@ -53,6 +53,7 @@ impl Host {
         );
         let bin = base.join(".local/bin");
         save(&bin.join("harness-switch"), "exit 88", 0o600);
+        save(&bin.join("new-work"), "#!/bin/sh\nexit 99", 0o700);
         let wrapper = bin.join("harness-switch-codex");
         symlink("harness-switch", &wrapper).unwrap();
         let provider = json!({"driver":"codex","enabled":true,
@@ -202,6 +203,8 @@ fn signed_out_slot_stays_in_roster_and_cannot_mask_stale_active_usage() {
     let (inv, audit) = h.check("closed", true, "deferred");
     assert_eq!(inv["pools"][0]["accounts"].as_array().unwrap().len(), 2);
     assert_eq!(audit["catalog"]["pairs"][0]["excluded_slots"], json!({}));
+    assert_eq!(audit["catalog"]["pairs"][0]["verified_on_rotation"], true);
+    assert_eq!(inv["pairs"], json!([]));
     assert_eq!(inv["pools"][0]["ceiling"], 0);
     let mut a = h.cache.clone();
     a["windows"]["primary"]["observed_at"] = json!(h.at - 900);
@@ -317,6 +320,8 @@ fn existing_assignment_stays_closed_after_lease_expiry_until_reconciled() {
     std::thread::sleep(expiry.duration_since(SystemTime::now()).unwrap_or_default());
     let (cut, audit) = h.check("expired", true, "deferred");
     assert_eq!(cut["pools"][0]["ceiling"], 0);
+    assert_eq!(cut["pools"][0]["external_in_flight"], 0);
+    assert_eq!(cut["pools"][0]["external_reserved"], 0);
     assert!(
         audit["gaps"]
             .as_array()
@@ -369,4 +374,54 @@ echo '{"allowed":false,"limit":8,"working":1,"reserved":0}'
     );
     let (inv, _) = h.check("veto", true, "deferred");
     assert_eq!(inv["pools"][0]["ceiling"], 0);
+}
+
+#[test]
+fn missing_host_controls_publish_only_a_cut() {
+    let h = Host::new();
+    let bin = h.home.path().join(".local/bin");
+    for (name, gap) in [
+        ("new-work", "new_work_unavailable"),
+        ("t3-agent-pool", "local_status_unavailable"),
+    ] {
+        fs::rename(bin.join(name), bin.join("held")).unwrap();
+        let (inv, audit) = h.check(name, true, "deferred");
+        assert!(audit["gaps"].as_array().unwrap().contains(&json!(gap)));
+        assert_eq!(inv["pools"][0]["ceiling"], 0);
+        fs::rename(bin.join("held"), bin.join(name)).unwrap();
+    }
+}
+
+#[test]
+fn never_redates_a_stale_or_future_measurement() {
+    let h = Host::new();
+    let path = h.home.path().join(ROOT).join("report.json");
+    let mut report: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for stamp in [h.at - 8 * 86400, h.at + 120] {
+        report["input"]["sources"]["page"]["captured_at"] = json!(stamp);
+        save(&path, report.to_string(), 0o600);
+        let (inv, _) = h.check(&format!("report-{stamp}"), true, "preview");
+        assert_eq!(inv["pairs"][1]["evidence"], json!([]));
+    }
+}
+
+#[test]
+fn returning_slot_must_prove_support_again_even_with_a_new_account_reading() {
+    let h = Host::new();
+    let mut slot = h.cache.clone();
+    slot["signed_out_at"] = json!(h.at - 100);
+    h.slot("b", &slot);
+    let (before, old) = h.check("signed-out", true, "deferred");
+    assert_eq!(old["rotating_slots"], 1);
+    slot["signed_out_at"] = Value::Null;
+    slot["signed_in_at"] = json!(h.at - 60);
+    h.slot("b", &slot);
+    let (after, live) = h.check("returned", true, "deferred");
+    assert_eq!(live["rotating_slots"], 2);
+    assert_eq!(
+        before["pools"][0]["accounts"],
+        after["pools"][0]["accounts"]
+    );
+    assert_eq!(live["catalog"]["pairs"][0]["verified_on_rotation"], false);
+    assert_eq!(after["pairs"], json!([]));
 }

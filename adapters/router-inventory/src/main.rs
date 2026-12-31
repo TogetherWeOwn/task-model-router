@@ -67,10 +67,14 @@ fn run() -> Result<()> {
     let clear_before = host::clear(&ledger)?;
     let start = now()?;
     let live = host::catalog(&home)?;
-    let local = host::local(&home)?;
+    let local = host::local(&home).ok();
+    if !host::has_new_work(&home) {
+        gaps.insert("new_work_unavailable");
+    }
     let remote = host::remote(&paths.state_dir, start)?;
     let (snapshot, slots) = host::capture(&paths, &key)?;
-    if !clear_before || !host::clear(&ledger)? {
+    let reconciled = clear_before && host::clear(&ledger)?;
+    if !reconciled {
         gaps.insert("reconcile_router_work");
     }
     let sampled = now()?;
@@ -90,8 +94,10 @@ fn run() -> Result<()> {
     for slot in slots.values() {
         gaps.extend(slot.gaps.iter().copied());
     }
-    let room = local.room();
-    if room == 0 {
+    let room = local.as_ref().map_or(0, host::Local::room);
+    if local.is_none() {
+        gaps.insert("local_status_unavailable");
+    } else if room == 0 {
         gaps.insert("local_admission_closed");
     }
     let authority = capacity.filter(|a| a.current(&accounts, remote, sampled));
@@ -123,7 +129,7 @@ fn run() -> Result<()> {
             {
                 row["required_windows"] = json!(["secondary"]);
             }
-            if let Some(a) = &authority {
+            if let Some(a) = authority.as_ref().filter(|_| reconciled) {
                 row["observed_at"] = json!(a.observed_at.min(start));
                 row["external_in_flight"] = json!(a.external_in_flight);
                 row["external_reserved"] = json!(a.external_reserved);
@@ -134,8 +140,14 @@ fn run() -> Result<()> {
         }
         pools.push(row);
     }
-    let inventory = json!({"consumer":"t3","schema_version":1,"max_capacity_age_seconds":MAX_AGE,
-        "max_evidence_age_seconds":WEEK,"mapping_version":catalog["mapping_version"],"pools":pools,"pairs":pairs});
+    let inventory = json!({
+        "consumer":"t3", "schema_version":1, "max_capacity_age_seconds":MAX_AGE,
+        "max_evidence_age_seconds":WEEK, "mapping_version":catalog["mapping_version"],
+        "pools":pools, "pairs":pairs
+    });
+    if inventory.to_string().len() > 1_048_576 {
+        return Err("inventory exceeds route-plan input limit");
+    }
     let input = Input {
         inventory: serde_json::from_value(inventory.clone()).map_err(|_| "invalid inventory")?,
         task: Task {

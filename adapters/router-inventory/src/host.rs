@@ -159,6 +159,12 @@ impl Local {
     }
 }
 
+pub fn has_new_work(home: &Path) -> bool {
+    home.join(".local/bin/new-work")
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.mode() & 0o100 != 0)
+}
+
 pub fn local(home: &Path) -> Result<Local> {
     query(Command::new(home.join(".local/bin/t3-agent-pool")).arg("--local-status"))
 }

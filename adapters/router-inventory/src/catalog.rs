@@ -134,12 +134,19 @@ pub fn bind(
                 .into_iter()
                 .map(|(source, record_id)| json!({"source":source,"record_id":record_id}))
                 .collect();
-            catalog.push(json!({"model":model,"effort":effort,"effort_order":order,"excluded_slots":unsupported,"evidence":evidence}));
-            if let Some(order) = order
-                && unsupported.is_empty()
-                && slots.values().any(|s| s.rotating)
-            {
-                pairs.push(json!({"model":model,"effort":effort,"effort_order":order,"pool":"codex","capabilities":["tools"],"evidence":evidence}));
+            let verified =
+                order.is_some() && unsupported.is_empty() && slots.values().any(|s| s.rotating);
+            catalog.push(json!({
+                "model":model, "effort":effort, "effort_order":order, "excluded_slots":unsupported,
+                "verified_on_rotation":verified, "evidence":evidence
+            }));
+            // The current route-plan contract certifies the pair on the entire
+            // configured roster. A signed-out slot can return before the next refresh.
+            if verified && slots.values().all(|s| s.rotating) {
+                pairs.push(json!({
+                    "model":model, "effort":effort, "effort_order":order, "pool":"codex",
+                    "capabilities":["tools"], "evidence":evidence
+                }));
             }
         }
     }
