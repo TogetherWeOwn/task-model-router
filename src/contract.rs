@@ -136,9 +136,53 @@ impl Candidate {
     }
 }
 
-impl Snapshot {
+/// Admission accepts a bare contract or a model-input envelope. Preview
+/// metadata has no authority over the snapshot or the quota configuration.
+pub(crate) struct AssignmentInput {
+    pub snapshot: Snapshot,
+    pub candidate_buckets: Option<BTreeMap<String, String>>,
+}
+
+impl AssignmentInput {
     pub fn parse(input: &str) -> Result<Self, String> {
         let mut root = Object::parse(input)?;
+        if !root.0.contains_key("snapshot") {
+            return Ok(Self {
+                snapshot: Snapshot::from_object(root)?,
+                candidate_buckets: None,
+            });
+        }
+        let snapshot = Snapshot::from_object(root.object("snapshot")?)?;
+        snapshot.decision_from_object(root.object("decision")?)?;
+        if !matches!(root.take("reports")?, Value::Array(_) | Value::Object(_)) {
+            return Err("invalid reports".into());
+        }
+        if !matches!(
+            root.take("pacing")?,
+            Value::Object(_) | Value::Array(_) | Value::Null
+        ) {
+            return Err("invalid pacing".into());
+        }
+        let mut mapping = root.object("candidate_buckets")?;
+        let mut buckets = BTreeMap::new();
+        for id in snapshot.candidates.keys() {
+            buckets.insert(id.clone(), mapping.text(id)?);
+        }
+        mapping.finish()?;
+        root.finish()?;
+        Ok(Self {
+            snapshot,
+            candidate_buckets: Some(buckets),
+        })
+    }
+}
+
+impl Snapshot {
+    pub fn parse(input: &str) -> Result<Self, String> {
+        Self::from_object(Object::parse(input)?)
+    }
+
+    fn from_object(mut root: Object) -> Result<Self, String> {
         let versions = root.versions()?;
         let timestamp = root.number("timestamp")?;
         let mut fields = root.object("task")?;
@@ -216,35 +260,41 @@ impl Snapshot {
     }
 
     pub fn parse_decision(&self, output: &str) -> Result<Decision, String> {
-        let mut root = Object::parse(output)?;
+        self.decision_from_object(Object::parse(output)?)
+    }
+
+    fn decision_from_object(&self, mut root: Object) -> Result<Decision, String> {
         if root.versions()? != self.versions {
             return Err("decision versions differ from snapshot".into());
         }
-        let decision = match root.text("status")?.as_str() {
+        let choice = match root.text("status")?.as_str() {
             "selected" => {
                 let mut selected = root.object("selected")?;
                 let id = selected.text("id")?;
-                let decision = self.decision(Some(&id))?;
-                let candidate = &self.candidates[&id];
+                let candidate = self
+                    .candidates
+                    .get(&id)
+                    .ok_or("unknown selected candidate")?;
                 if selected.text("model")? != candidate.model
                     || selected.effort()? != candidate.effort
                 {
                     return Err("selected model or effort differs from candidate".into());
                 }
                 selected.finish()?;
-                decision
+                Some(id)
             }
-            "deferred" => self.decision(None)?,
+            "deferred" => None,
             _ => return Err("unknown decision status".into()),
         };
         let mut reasons = root.object("reasons")?;
+        root.finish()?;
+        let decision = self.decision(choice.as_deref())?;
         for (id, reason) in &decision.reasons {
             if reasons.text(id)? != reason.as_str() {
                 return Err(format!("incorrect reason for {id}"));
             }
         }
         reasons.finish()?;
-        root.finish()?;
         Ok(decision)
     }
 }
@@ -287,7 +337,13 @@ struct Object(BTreeMap<String, Value>);
 impl Value {
     fn text(self, name: &str) -> Result<String, String> {
         match self {
-            Value::Text(s) => Ok(s),
+            Value::Text(s)
+                if !s.is_empty()
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)) =>
+            {
+                Ok(s)
+            }
             _ => Err(format!("expected a string for {name}")),
         }
     }
@@ -394,6 +450,8 @@ mod json {
         Text(String),
         Number(u64),
         Bool(bool),
+        Null,
+        OtherNumber,
     }
 
     pub(super) fn parse(input: &str) -> Result<Value, String> {
@@ -409,6 +467,18 @@ mod json {
             ));
         }
         Ok(value)
+    }
+
+    fn hex_quad(chars: &mut std::str::Chars<'_>) -> Result<u32, String> {
+        let mut code = 0;
+        for _ in 0..4 {
+            let digit = chars
+                .next()
+                .and_then(|c| c.to_digit(16))
+                .ok_or("invalid Unicode escape")?;
+            code = code * 16 + digit;
+        }
+        Ok(code)
     }
 
     struct Reader<'a>(&'a str);
@@ -435,34 +505,75 @@ mod json {
 
         fn text(&mut self) -> Result<String, String> {
             self.expect("\"")?;
-            let (raw, rest) = self.0.split_once('"').ok_or("unterminated string")?;
+            // Preview metadata may contain arbitrary JSON strings. The
+            // contract applies its narrower token grammar in Value::text.
+            let mut chars = self.0.chars();
             let mut text = String::new();
-            let mut chars = raw.chars();
-            while let Some(mut ch) = chars.next() {
-                if ch == '\\' {
-                    if chars.next() != Some('u') {
-                        return Err("expected a Unicode escape".into());
+            while let Some(ch) = chars.next() {
+                match ch {
+                    '"' => {
+                        self.0 = chars.as_str();
+                        return Ok(text);
                     }
-                    let mut code = 0;
-                    for _ in 0..4 {
-                        let digit = chars
-                            .next()
-                            .and_then(|c| c.to_digit(16))
-                            .ok_or("invalid Unicode escape")?;
-                        code = code * 16 + digit;
-                    }
-                    ch = char::from_u32(code).ok_or("invalid Unicode character")?;
+                    '\\' => text.push(match chars.next() {
+                        Some(c @ ('"' | '\\' | '/')) => c,
+                        Some('b') => '\x08',
+                        Some('f') => '\x0c',
+                        Some('n') => '\n',
+                        Some('r') => '\r',
+                        Some('t') => '\t',
+                        Some('u') => {
+                            let mut code = hex_quad(&mut chars)?;
+                            if (0xd800..=0xdbff).contains(&code) {
+                                if chars.next() != Some('\\') || chars.next() != Some('u') {
+                                    return Err("missing low surrogate".into());
+                                }
+                                let low = hex_quad(&mut chars)?;
+                                if !(0xdc00..=0xdfff).contains(&low) {
+                                    return Err("invalid low surrogate".into());
+                                }
+                                code = 0x10000 + ((code - 0xd800) << 10) + low - 0xdc00;
+                            }
+                            char::from_u32(code).ok_or("invalid Unicode character")?
+                        }
+                        _ => return Err("invalid escape".into()),
+                    }),
+                    '\0'..='\x1f' => return Err("control character in string".into()),
+                    _ => text.push(ch),
                 }
-                if !ch.is_ascii_alphanumeric() && !matches!(ch, '.' | '-' | '_') {
-                    return Err("invalid token character".into());
-                }
-                text.push(ch);
             }
-            if text.is_empty() {
-                return Err("empty token".into());
+            Err("unterminated string".into())
+        }
+
+        fn digits(&mut self) -> Result<(), String> {
+            let rest = self.0.trim_start_matches(|c: char| c.is_ascii_digit());
+            if rest.len() == self.0.len() {
+                return Err("expected digits".into());
             }
             self.0 = rest;
-            Ok(text)
+            Ok(())
+        }
+
+        fn number(&mut self) -> Result<Value, String> {
+            let start = self.0;
+            if let Some(rest) = self.0.strip_prefix('-') {
+                self.0 = rest;
+            }
+            if let Some(rest) = self.0.strip_prefix('0') {
+                self.0 = rest;
+            } else {
+                self.digits()?;
+            }
+            if let Some(rest) = self.0.strip_prefix('.') {
+                self.0 = rest;
+                self.digits()?;
+            }
+            if let Some(rest) = self.0.strip_prefix(['e', 'E']) {
+                self.0 = rest.strip_prefix(['+', '-']).unwrap_or(rest);
+                self.digits()?;
+            }
+            let raw = &start[..start.len() - self.0.len()];
+            Ok(raw.parse().map(Value::Number).unwrap_or(Value::OtherNumber))
         }
 
         fn value(&mut self, depth: u8) -> Result<Value, String> {
@@ -502,17 +613,10 @@ mod json {
             if self.0.starts_with('"') {
                 return self.text().map(Value::Text);
             }
-            let len = self.0.bytes().take_while(u8::is_ascii_digit).count();
-            let (digits, rest) = self.0.split_at(len);
-            if digits.is_empty() {
-                return Err("expected a contract JSON value".into());
+            if self.eat("null") {
+                return Ok(Value::Null);
             }
-            if len > 1 && digits.starts_with('0') {
-                return Err("leading zero".into());
-            }
-            let number = digits.parse().map_err(|_| "integer overflow")?;
-            self.0 = rest;
-            Ok(Value::Number(number))
+            self.number()
         }
     }
 }

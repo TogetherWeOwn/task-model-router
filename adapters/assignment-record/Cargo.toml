@@ -1,0 +1,16 @@
+[package]
+name = "assignment-record"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+default-run = "assignment-record"
+
+[dependencies]
+task-model-router = { path = "../.." }
+capacity = { path = "../capacity" }
+reservations = { path = "../reservations" }
+
+[[bin]]
+name = "outcomes"
+path = "../outcomes/src/main.rs"
