@@ -244,3 +244,30 @@ fn effort_only_join_respects_newer_live_use_and_checks_every_cycle() {
     h.observe("a", &extra);
     assert!(!h.admitted());
 }
+
+#[test]
+fn legacy_window_never_substitutes_for_a_verified_sign_out() {
+    let h = Host::new();
+    let (mut out, _) = h.legacy();
+    out["signed_out_at"] = json!(h.at - 20);
+    h.slot("a", &out);
+    assert!(h.admitted());
+    for (field, value) in [
+        ("signed_out_at", json!(0)),
+        ("signed_out_at", json!(h.at + 60)),
+        ("signed_out_at", json!(h.at - 1210)),
+        ("as_of", Value::Null),
+        ("as_of", json!((h.at - 30) * 1_000_000)),
+        ("unsure_since", json!(h.at * 1_000_000)),
+        ("updated_at", json!(h.at - 30)),
+        ("updated_at", json!(h.at + 60)),
+    ] {
+        let mut bad = out.clone();
+        bad[field] = value;
+        h.slot("a", &bad);
+        assert!(!h.admitted(), "{field}");
+    }
+    out["signed_out_at"] = Value::Null;
+    h.slot("a", &out);
+    assert!(!h.admitted());
+}

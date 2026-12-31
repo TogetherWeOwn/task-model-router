@@ -223,10 +223,12 @@ impl Projection {
             return;
         };
         if status.shared.state != AssessmentState::AccountUnavailable
-            || status
-                .windows
-                .iter()
-                .any(|w| matches!(w.state, WindowState::ClockSkew | WindowState::Unverified))
+            || status.windows.iter().any(|w| {
+                // Sign-out retains legacy windows with no observation
+                // date. They supply no capacity or return evidence.
+                w.state == WindowState::ClockSkew
+                    || (w.state == WindowState::Unverified && w.observed_at.is_some())
+            })
         {
             self.issue = Some(Issue::AccountUnavailable);
             return;
