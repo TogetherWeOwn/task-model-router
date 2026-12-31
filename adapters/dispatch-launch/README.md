@@ -122,8 +122,10 @@ router="$state/releases/$version"
 Preview checks the current inputs. Admission also checks existing holds and
 overlapping work under the shared lock. Treat the committed target in the
 record as authoritative. The ranking lists the eligible pairs and blockers.
-Both inventory modes recheck capacity after the potentially blocking
-project lookup. The final project read refuses lock contention. The launcher
+Both inventory modes recheck capacity after waiting for the project lookup
+and for any prior operator action. Installed mode verifies that the provider
+settings and wrapper identity still match the original catalog. The last
+project read and process creation gate both refuse lock contention. The launcher
 checks the enabled scope, holds and deadline immediately before spawning.
 A detected withdrawal records a confirmed no-start. External providers do
 not share the launch lock. Changes after the final reads still require

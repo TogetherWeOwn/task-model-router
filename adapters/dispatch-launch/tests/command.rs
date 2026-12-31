@@ -24,6 +24,12 @@ fn withdrawal_during_project_lookup_prevents_launch() {
     }
 }
 
+#[test]
+fn waiting_for_an_operator_action_cannot_extend_a_stale_grant() {
+    run_assignment(Some("spawn-quota"));
+    run_assignment(Some("spawn-ceiling"));
+}
+
 fn run_assignment(cut: Option<&str>) {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();
@@ -168,7 +174,11 @@ printf '%s\n' '{"threadId":"mcp:thread","runId":"run:one"}'
         let lock = fs::File::options()
             .create(true)
             .append(true)
-            .open(root.join("ledger/route.lock"))
+            .open(root.join(if kind.starts_with("spawn-") {
+                "spawn.lock"
+            } else {
+                "ledger/route.lock"
+            }))
             .unwrap();
         lock.lock().unwrap();
         let mut pending = start(&dispatch);

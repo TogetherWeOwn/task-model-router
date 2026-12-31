@@ -469,8 +469,14 @@ impl Host {
             // The project lookup can wait behind a writer. Finish that
             // wait before reading the final quotas, scope and holds.
             self.check(destination)?;
+            // Wait out any existing operator action *before* validating
+            // capacity. Keep pause available during the slow reads, then
+            // refuse a new contention instead of waiting on stale data.
+            let spawn = self.lock("spawn.lock")?;
+            spawn.unlock().map_err(|_| "cannot release spawn lock")?;
+            self.check_scope(destination)?;
             verify(&decision.offer.target)?;
-            let _spawn = self.lock("spawn.lock")?;
+            spawn.try_lock().map_err(|_| "spawn control busy")?;
             if let Destination::T3 { project } = destination {
                 self.guard_overrides(project, true)?;
             }
