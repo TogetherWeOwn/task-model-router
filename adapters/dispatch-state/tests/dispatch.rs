@@ -734,3 +734,123 @@ fn missing_history_never_initializes_an_empty_store_over_an_existing_one() {
         );
     }
 }
+
+fn family(base: &Offer, name: &str) -> Offer {
+    let mut o = base.clone();
+    o.target.model = format!("sample-{name}");
+    o.capacity.source_id = format!("rotation.claude.{name}");
+    let mut window = o.capacity.windows[1].clone();
+    window.name = format!("slot.seven_day_{name}");
+    o.capacity.required_windows.push(window.name.clone());
+    o.capacity.windows.push(window);
+    o
+}
+
+#[test]
+fn family_views_race_for_one_rotation_slot() {
+    let (_dir, store) = fixture();
+    let base = offer(Pool::Claude);
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|s| {
+        let jobs = ["opus", "sonnet"].map(|name| {
+            let o = family(&base, name);
+            let store = &store;
+            let barrier = &barrier;
+            s.spawn(move || {
+                barrier.wait();
+                store.admit(&request(name), 1, &[o]).unwrap()
+            })
+        });
+        let mut outcomes = jobs.map(|job| match job.join().unwrap() {
+            Admission::Created(_) => 1,
+            Admission::Deferred(a) if a.skipped == [Block::Full] => 0,
+            other => panic!("{other:?}"),
+        });
+        outcomes.sort();
+        assert_eq!(outcomes, [0, 1]);
+    });
+}
+
+#[test]
+fn family_cut_is_local_but_shared_window_and_ceiling_cuts_cross_views() {
+    for shared_window in [false, true] {
+        let (dir, store) = fixture();
+        let base = offer(Pool::Claude);
+        let mut opus = family(&base, "opus");
+        let sonnet = family(&base, "sonnet");
+        opus.capacity.windows[2].usage = WindowUsage::Percent { used_bps: 10000 };
+        opus.capacity.available = false;
+        store.observe(&opus.capacity).unwrap();
+        create(&store, "first", std::slice::from_ref(&sonnet));
+        store
+            .reconcile("first", 1, Event::ConfirmedNoStart)
+            .unwrap();
+        if shared_window {
+            opus.capacity.windows[0].usage = WindowUsage::Percent { used_bps: 10000 };
+        } else {
+            opus.capacity.ceiling = 0;
+        }
+        store.observe(&opus.capacity).unwrap();
+        let reopened = Store::open(dir.path()).unwrap();
+        blocked(&reopened, "stale", &sonnet, Block::Rollback);
+    }
+}
+
+#[test]
+fn one_source_can_offer_different_applicable_family_windows() {
+    let (_dir, store) = fixture();
+    let base = offer(Pool::Claude);
+    let mut a = family(&base, "opus");
+    let mut b = family(&base, "sonnet");
+    a.capacity.source_id = base.capacity.source_id.clone();
+    b.capacity.source_id = base.capacity.source_id.clone();
+    a.capacity.windows[2].usage = WindowUsage::Percent { used_bps: 10000 };
+    let choice = create(&store, "first", &[a.clone(), b.clone()]);
+    assert_eq!(choice.skipped, [Block::Exhausted]);
+    assert_eq!(choice.decision.unwrap().offer, b);
+    blocked(&store, "second", &a, Block::Exhausted);
+    a.capacity.windows.pop();
+    a.capacity.required_windows.pop();
+    store
+        .reconcile("first", 1, Event::ConfirmedNoStart)
+        .unwrap();
+    blocked(&store, "third", &a, Block::Rollback);
+}
+
+#[test]
+fn older_status_cannot_add_a_missing_window_to_a_current_projection() {
+    let (_dir, store) = fixture();
+    let o = offer(Pool::Codex);
+    store.observe(&o.capacity).unwrap();
+    let mut old = o.capacity.clone();
+    old.observed_at -= 1;
+    old.required_windows.push("legacy".into());
+    store.observe(&old).unwrap();
+    create(&store, "ok", &[o]);
+}
+
+#[test]
+fn changed_unit_estimate_cannot_discount_a_pending_launch() {
+    let (_dir, store) = fixture();
+    let mut o = offer(Pool::Codex);
+    o.capacity.ceiling = 3;
+    o.capacity.windows[0].usage = WindowUsage::Metered {
+        limit: 10,
+        used: 0,
+        reserved: 0,
+        units_per_assignment: 9,
+    };
+    create(&store, "expensive", std::slice::from_ref(&o));
+    o.capacity.windows[0].observed_at += 1;
+    o.capacity.windows[0].usage = WindowUsage::Metered {
+        limit: 10,
+        used: 0,
+        reserved: 0,
+        units_per_assignment: 2,
+    };
+    blocked(&store, "other", &o, Block::Full);
+    store
+        .reconcile("expensive", 1, Event::ConfirmedNoStart)
+        .unwrap();
+    create(&store, "retry", &[o]);
+}
