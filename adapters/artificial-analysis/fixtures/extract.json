@@ -58,6 +58,7 @@
         "data": [
           {
             "id": "agent-a",
+            "variant_of": null,
             "agent": {"name": "Synthetic Harness"},
             "model": {"slug": "kite-high", "effort": "high"},
             "is_router": false,

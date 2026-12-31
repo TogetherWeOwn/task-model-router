@@ -1,6 +1,6 @@
 use crate::{Kind, Metric, Result, State};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Number, Value};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Serialize)]
@@ -16,15 +16,27 @@ use Direction::{Contextual, Higher, Lower};
 struct Family {
     prefix: &'static str,
     unit: &'static str,
+    range: Range,
     direction: Direction,
     weight_group: &'static str,
     fields: &'static [&'static str],
+}
+
+#[derive(Clone, Copy)]
+enum Range {
+    Signed,
+    Nonnegative,
+    Count,
+    UnitInterval,
+    Hundred,
+    SignedHundred,
 }
 
 const MODEL: &[Family] = &[
     Family {
         prefix: "/evaluations",
         unit: "index_points",
+        range: Range::Signed,
         direction: Higher,
         weight_group: "quality_composite",
         fields: &[
@@ -38,12 +50,20 @@ const MODEL: &[Family] = &[
             "artificial_analysis_engineering_index",
             "artificial_analysis_economics_index",
             "artificial_analysis_multilingual_index",
-            "aa_omniscience_index",
         ],
     },
     Family {
         prefix: "/evaluations",
+        unit: "index_points",
+        range: Range::SignedHundred,
+        direction: Higher,
+        weight_group: "quality_composite",
+        fields: &["aa_omniscience_index"],
+    },
+    Family {
+        prefix: "/evaluations",
         unit: "fraction",
+        range: Range::UnitInterval,
         direction: Higher,
         weight_group: "quality_component",
         fields: &[
@@ -77,6 +97,7 @@ const MODEL: &[Family] = &[
     Family {
         prefix: "/evaluations",
         unit: "elo",
+        range: Range::Signed,
         direction: Higher,
         weight_group: "quality_component",
         fields: &["aa_briefcase_elo", "gdpval_aa_elo", "code2video_aa_elo"],
@@ -84,6 +105,7 @@ const MODEL: &[Family] = &[
     Family {
         prefix: "/performance",
         unit: "output_tokens_per_second",
+        range: Range::Nonnegative,
         direction: Higher,
         weight_group: "latency",
         fields: &["median_output_tokens_per_second"],
@@ -91,6 +113,7 @@ const MODEL: &[Family] = &[
     Family {
         prefix: "/performance",
         unit: "seconds",
+        range: Range::Nonnegative,
         direction: Lower,
         weight_group: "latency",
         fields: &[
@@ -102,6 +125,7 @@ const MODEL: &[Family] = &[
     Family {
         prefix: "/pricing",
         unit: "usd_per_million_tokens",
+        range: Range::Nonnegative,
         direction: Lower,
         weight_group: "cost",
         fields: &[
@@ -116,6 +140,7 @@ const MODEL: &[Family] = &[
     Family {
         prefix: "/artificial_analysis_intelligence_index_cost/cost_per_task",
         unit: "usd_per_task",
+        range: Range::Nonnegative,
         direction: Lower,
         weight_group: "cost",
         fields: &["total_cost", "input_cost", "reasoning_cost", "answer_cost"],
@@ -123,6 +148,7 @@ const MODEL: &[Family] = &[
     Family {
         prefix: "/artificial_analysis_intelligence_index_cost",
         unit: "usd",
+        range: Range::Nonnegative,
         direction: Contextual,
         weight_group: "context",
         fields: &["total_cost", "input_cost", "reasoning_cost", "answer_cost"],
@@ -130,6 +156,7 @@ const MODEL: &[Family] = &[
     Family {
         prefix: "/artificial_analysis_intelligence_index_token_counts",
         unit: "tokens",
+        range: Range::Count,
         direction: Contextual,
         weight_group: "context",
         fields: &[
@@ -142,6 +169,7 @@ const MODEL: &[Family] = &[
     Family {
         prefix: "",
         unit: "tokens",
+        range: Range::Count,
         direction: Contextual,
         weight_group: "context",
         fields: &["context_window_tokens"],
@@ -152,6 +180,7 @@ const PERFORMANCE: &[Family] = &[
     Family {
         prefix: "",
         unit: "seconds",
+        range: Range::Nonnegative,
         direction: Lower,
         weight_group: "latency",
         fields: &[
@@ -163,6 +192,7 @@ const PERFORMANCE: &[Family] = &[
     Family {
         prefix: "",
         unit: "output_tokens_per_second",
+        range: Range::Nonnegative,
         direction: Higher,
         weight_group: "latency",
         fields: &["mean_output_tokens_per_second"],
@@ -170,6 +200,7 @@ const PERFORMANCE: &[Family] = &[
     Family {
         prefix: "",
         unit: "fraction",
+        range: Range::UnitInterval,
         direction: Lower,
         weight_group: "reliability",
         fields: &["endpoint_error_rate"],
@@ -180,6 +211,7 @@ const AGENT: &[Family] = &[
     Family {
         prefix: "",
         unit: "index_points",
+        range: Range::Hundred,
         direction: Higher,
         weight_group: "quality_composite",
         fields: &["coding_agent_index"],
@@ -187,6 +219,7 @@ const AGENT: &[Family] = &[
     Family {
         prefix: "",
         unit: "usd_per_task",
+        range: Range::Nonnegative,
         direction: Lower,
         weight_group: "cost",
         fields: &["cost_per_task"],
@@ -194,6 +227,7 @@ const AGENT: &[Family] = &[
     Family {
         prefix: "",
         unit: "seconds",
+        range: Range::Nonnegative,
         direction: Lower,
         weight_group: "latency",
         fields: &["time_per_task_seconds"],
@@ -201,6 +235,7 @@ const AGENT: &[Family] = &[
     Family {
         prefix: "",
         unit: "tokens_per_task",
+        range: Range::Nonnegative,
         direction: Contextual,
         weight_group: "context",
         fields: &[
@@ -213,6 +248,7 @@ const AGENT: &[Family] = &[
     Family {
         prefix: "",
         unit: "fraction",
+        range: Range::UnitInterval,
         direction: Contextual,
         weight_group: "context",
         fields: &["cache_hit_rate"],
@@ -223,6 +259,7 @@ const ARENA: &[Family] = &[
     Family {
         prefix: "",
         unit: "elo",
+        range: Range::Signed,
         direction: Higher,
         weight_group: "quality_component",
         fields: &["elo"],
@@ -230,6 +267,7 @@ const ARENA: &[Family] = &[
     Family {
         prefix: "",
         unit: "elo",
+        range: Range::Nonnegative,
         direction: Contextual,
         weight_group: "context",
         fields: &["ci_95"],
@@ -239,6 +277,7 @@ const ARENA: &[Family] = &[
 const SPEECH_TO_SPEECH: &[Family] = &[Family {
     prefix: "",
     unit: "fraction",
+    range: Range::UnitInterval,
     direction: Higher,
     weight_group: "quality_component",
     fields: &["bba_score", "fdb_score", "tau_voice_score"],
@@ -248,6 +287,7 @@ const SPEECH_TO_TEXT: &[Family] = &[
     Family {
         prefix: "",
         unit: "word_error_ratio",
+        range: Range::Nonnegative,
         direction: Lower,
         weight_group: "quality_composite",
         fields: &["aa_wer_index"],
@@ -255,6 +295,7 @@ const SPEECH_TO_TEXT: &[Family] = &[
     Family {
         prefix: "",
         unit: "word_error_ratio",
+        range: Range::Nonnegative,
         direction: Lower,
         weight_group: "quality_component",
         fields: &[
@@ -271,11 +312,22 @@ pub(crate) fn metrics(kind: Kind, row: &Value) -> Result<BTreeMap<String, Metric
         Kind::Model => {
             add(&mut metrics, row, "", MODEL)?;
             add(&mut metrics, row, "/performance_v3", PERFORMANCE)?;
-            for workload in ["1k", "10k", "100k", "multi_turn"] {
-                let prefix = format!("/performance_v3/workloads/{workload}");
-                if row.pointer(&prefix).is_some() {
-                    add(&mut metrics, row, &prefix, PERFORMANCE)?;
+            let path = "/performance_v3/workloads";
+            match metric_value(row, path)? {
+                None | Some(Value::Null) => {}
+                Some(Value::Object(workloads)) => {
+                    for workload in ["1k", "10k", "100k", "multi_turn"] {
+                        if workloads.contains_key(workload) {
+                            add(
+                                &mut metrics,
+                                row,
+                                &format!("{path}/{workload}"),
+                                PERFORMANCE,
+                            )?;
+                        }
+                    }
                 }
+                Some(_) => return Err(format!("expected object or null at {path}")),
             }
         }
         Kind::CodingAgent => add(&mut metrics, row, "", AGENT)?,
@@ -303,8 +355,11 @@ fn add(
     for family in families {
         for field in family.fields {
             let path = format!("{parent}{}/{field}", family.prefix);
-            let (value, state) = match row.pointer(&path) {
-                Some(Value::Number(number)) => (Some(number.clone()), State::Measured),
+            let (value, state) = match metric_value(row, &path)? {
+                Some(Value::Number(number)) => {
+                    family.range.validate(&path, number)?;
+                    (Some(number.clone()), State::Measured)
+                }
                 Some(Value::Null) => (None, State::Null),
                 None => (None, State::Absent),
                 Some(_) => return Err(format!("expected numeric value or null at {path}")),
@@ -322,4 +377,69 @@ fn add(
         }
     }
     Ok(())
+}
+
+fn metric_value<'a>(row: &'a Value, path: &str) -> Result<Option<&'a Value>> {
+    let mut value = row;
+    for key in path.trim_start_matches('/').split('/') {
+        match value {
+            Value::Null => return Ok(None),
+            Value::Object(object) => match object.get(key) {
+                Some(child) => value = child,
+                None => return Ok(None),
+            },
+            _ => return Err(format!("expected object or null in metric path {path}")),
+        }
+    }
+    Ok(Some(value))
+}
+
+impl Range {
+    fn validate(self, path: &str, number: &Number) -> Result<()> {
+        if matches!(self, Self::Signed) {
+            return Ok(());
+        }
+        let text = number.as_str();
+        let unsigned = text.strip_prefix('-').unwrap_or(text);
+        let (mantissa, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
+        let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        let digits = format!("{whole}{fraction}");
+        let significant = digits.trim_start_matches('0');
+        if significant.is_empty() {
+            return Ok(());
+        }
+        if text.starts_with('-') && !matches!(self, Self::SignedHundred) {
+            return Err(format!("expected a nonnegative value at {path}"));
+        }
+        if matches!(self, Self::Nonnegative) {
+            return Ok(());
+        }
+
+        let exponent = exponent.parse::<i64>().unwrap_or_else(|_| {
+            if exponent.starts_with('-') {
+                i64::MIN
+            } else {
+                i64::MAX
+            }
+        });
+        let places = (whole.len() as i64 - (digits.len() - significant.len()) as i64)
+            .saturating_add(exponent);
+        let significant = significant.trim_end_matches('0');
+        match self {
+            Self::Count if places < significant.len() as i64 => {
+                Err(format!("expected a whole token count at {path}"))
+            }
+            Self::UnitInterval if exceeds_power_of_ten(places, significant, 1) => {
+                Err(format!("expected a fraction at most 1 at {path}"))
+            }
+            Self::Hundred | Self::SignedHundred if exceeds_power_of_ten(places, significant, 3) => {
+                Err(format!("expected an index magnitude at most 100 at {path}"))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+fn exceeds_power_of_ten(places: i64, significant: &str, bound_places: i64) -> bool {
+    places > bound_places || (places == bound_places && significant != "1")
 }
