@@ -55,7 +55,13 @@ impl Host {
         save(&bin.join("harness-switch"), "exit 88", 0o600);
         let wrapper = bin.join("harness-switch-codex");
         symlink("harness-switch", &wrapper).unwrap();
-        save(&base.join(".t3/userdata/settings.json"),json!({"providerInstances":{"codex-auto":{"driver":"codex","enabled":true,"config":{"binaryPath":wrapper,"customModels":[]}}}}).to_string(),0o600);
+        let provider = json!({"driver":"codex","enabled":true,
+            "config":{"binaryPath":wrapper,"customModels":[]}});
+        save(
+            &base.join(".t3/userdata/settings.json"),
+            json!({"providerInstances":{"codex-auto":provider}}).to_string(),
+            0o600,
+        );
         save(
             &bin.join("t3-agent-pool"),
             r#"#!/bin/sh
@@ -79,7 +85,8 @@ echo '{"allowed":true,"limit":8,"working":5,"reserved":1,"watching":6}'
             "codex_rows":[{"model":SOL,"supportedReasoningEfforts":[{"reasoningEffort":"high"},"low"]}]}});
         let fixture: Value =
             serde_json::from_str(include_str!("../../route-plan/fixtures/inventory.json")).unwrap();
-        let authority = json!({"accounts":fixture["pools"][0]["accounts"],"observed_at":at-25,"ceiling":10,"external_in_flight":2,"external_reserved":1});
+        let authority = json!({"accounts":fixture["pools"][0]["accounts"],
+            "observed_at":at-25,"ceiling":10,"external_in_flight":2,"external_reserved":1});
         let h = Self {
             home,
             at,
@@ -249,7 +256,7 @@ fn binds_authority_to_roster_and_counts_live_remote_runs_once() {
             0o600,
         );
     }
-    let (_, audit) = h.check("counts", true, "preview");
+    let (_, audit) = h.check("known", true, "preview");
     assert_eq!(audit["active_remote_runs"], 1);
     h.authority["external_in_flight"] = json!(0);
     h.check("undercount", true, "deferred");
@@ -272,4 +279,94 @@ fn interrupted_journal_blocks_without_recovery() {
             .contains(&json!("reconcile_router_work"))
     );
     assert_eq!(fs::read(journal).unwrap(), bytes);
+}
+
+#[test]
+fn existing_assignment_stays_closed_after_lease_expiry_until_reconciled() {
+    use route_plan::{
+        Admission, Event, Input, Router,
+        harness_usage::{LocalPaths, collect},
+    };
+    let h = Host::new();
+    let base = h.home.path();
+    let root = base.join(ROOT);
+    let (inv, _) = h.check("initial", true, "preview");
+    let router = Router::open(root.join("ledger")).unwrap();
+    let snapshot = collect(
+        &LocalPaths {
+            config_file: base.join(".config/harness-switch/config.toml"),
+            data_dir: base.join("data"),
+            state_dir: base.join(STATE),
+            codex_home: base.join("codex"),
+            claude_home: base.join("claude"),
+            antigravity_home: base.join("other"),
+        },
+        &[42; 32],
+        600,
+    )
+    .unwrap();
+    let input: Input = serde_json::from_value(json!({"inventory":inv,"task":{"attempt":1,
+        "request":{"id":"fixture","consumer":"t3","task_class":"review","ttl_seconds":1,
+        "required_capabilities":["tools"]}}}))
+    .unwrap();
+    let report = fs::read_to_string(root.join("report.json")).unwrap();
+    let (Admission::Created(attempt), _) = router.admit(&input, &snapshot, &report).unwrap() else {
+        panic!("expected a reservation")
+    };
+    let expiry = attempt.decision.unwrap().expires_at;
+    std::thread::sleep(expiry.duration_since(SystemTime::now()).unwrap_or_default());
+    let (cut, audit) = h.check("expired", true, "deferred");
+    assert_eq!(cut["pools"][0]["ceiling"], 0);
+    assert!(
+        audit["gaps"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("reconcile_router_work"))
+    );
+    router
+        .reconcile("fixture", 1, Event::ConfirmedNoStart)
+        .unwrap();
+    h.check("reconciled", true, "preview");
+}
+
+#[test]
+fn rejects_stale_capacity_and_missing_standard_tier() {
+    let mut h = Host::new();
+    for stamp in [h.at - 601, h.at + 120] {
+        h.authority["observed_at"] = json!(stamp);
+        h.check(&format!("stamp-{stamp}"), true, "deferred");
+    }
+    h.authority["observed_at"] = json!(h.at);
+    let client = h.home.path().join("ops/bin/t3_official.py");
+    let no_standard = fs::read_to_string(&client)
+        .unwrap()
+        .replace("\"default\",", "");
+    save(&client, no_standard, 0o600);
+    let (inv, _) = h.check("tier", true, "deferred");
+    assert_eq!(inv["pairs"], json!([]));
+}
+
+#[test]
+fn local_veto_and_account_threshold_can_only_reduce_room() {
+    let h = Host::new();
+    let mut a = h.cache.clone();
+    a["windows"]["primary"]["used"] = json!(0.95);
+    h.slot("a", &a);
+    let (_, audit) = h.check("threshold", true, "deferred");
+    assert!(
+        audit["gaps"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("new_session_limit"))
+    );
+    h.slot("a", &h.cache);
+    save(
+        &h.home.path().join(".local/bin/t3-agent-pool"),
+        r#"#!/bin/sh
+echo '{"allowed":false,"limit":8,"working":1,"reserved":0}'
+"#,
+        0o700,
+    );
+    let (inv, _) = h.check("veto", true, "deferred");
+    assert_eq!(inv["pools"][0]["ceiling"], 0);
 }

@@ -27,7 +27,7 @@ fn write(path: &Path, value: &Value) -> Result<()> {
         .mode(0o600)
         .open(path)
         .map_err(|_| "cannot create private output")?;
-    file.write_all(&serde_json::to_vec(value).unwrap())
+    file.write_all(&serde_json::to_vec(value).map_err(|_| "invalid output")?)
         .and_then(|_| file.sync_all())
         .map_err(|_| "cannot save private output")
 }
@@ -62,17 +62,17 @@ fn run() -> Result<()> {
     let report =
         String::from_utf8(read(&root.join("report.json"), true)?).map_err(|_| "invalid report")?;
     let paths = usage::LocalPaths::from_env().map_err(|_| "missing usage paths")?;
-    let ledger = File::open(root.join("ledger")).map_err(|_| "ledger unavailable")?;
-    ledger.try_lock_shared().map_err(|_| "ledger busy")?;
     let mut gaps = BTreeSet::new();
-    if !host::clear(&root.join("ledger"))? {
-        gaps.insert("reconcile_router_work");
-    }
+    let ledger = root.join("ledger");
+    let clear_before = host::clear(&ledger)?;
     let start = now()?;
     let live = host::catalog(&home)?;
     let local = host::local(&home)?;
     let remote = host::remote(&paths.state_dir, start)?;
     let (snapshot, slots) = host::capture(&paths, &key)?;
+    if !clear_before || !host::clear(&ledger)? {
+        gaps.insert("reconcile_router_work");
+    }
     let sampled = now()?;
     let accounts: Vec<_> = snapshot
         .statuses
@@ -158,8 +158,11 @@ fn run() -> Result<()> {
         return Err("capture expired");
     }
     let deferred = plan.deferral.is_some();
-    let audit = json!({"schema_version":1,"checked_at":start,"catalog":catalog,"slots":slots,"gaps":gaps,
-        "local":local,"active_remote_runs":remote,"preview":plan});
+    let audit = json!({
+        "schema_version":1, "checked_at":start, "catalog":catalog, "slots":slots, "gaps":gaps,
+        "rotating_slots":slots.values().filter(|s|s.rotating).count(),
+        "local":local, "active_remote_runs":remote, "preview":plan
+    });
     fs::DirBuilder::new()
         .mode(0o700)
         .create(output)

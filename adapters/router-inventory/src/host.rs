@@ -70,6 +70,8 @@ pub fn clear(dir: &Path) -> Result<bool> {
         records: BTreeMap<String, Record>,
         pending: Value,
     }
+    let lock = File::open(dir).map_err(|_| "ledger unavailable")?;
+    lock.try_lock_shared().map_err(|_| "ledger busy")?;
     let path = dir.join("dispatch.json");
     let ledger = dir
         .join("reservations/ledger")
@@ -125,9 +127,17 @@ pub fn catalog(home: &Path) -> Result<Live> {
         return Err("unverified Codex provider");
     }
     // Use the installed read-only T3 client. No login, re-probe, or provider request.
-    query(Command::new("/usr/bin/python3").args(["-I","-B","-c",
-        "import json,sys;sys.path.insert(0,sys.argv[1]);import t3_official;print(json.dumps(t3_official.call('orchestrator_capabilities',{'search':'gpt-6.'})))"])
-        .arg(home.join("ops/bin")))
+    const FETCH: &str = r#"
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import t3_official
+print(json.dumps(t3_official.call("orchestrator_capabilities", {"search": "gpt-6."})))
+"#;
+    query(
+        Command::new("/usr/bin/python3")
+            .args(["-I", "-B", "-c", FETCH])
+            .arg(home.join("ops/bin")),
+    )
 }
 
 #[derive(Deserialize, Serialize)]
@@ -233,6 +243,7 @@ struct Models {
 #[derive(Serialize)]
 pub struct Slot {
     state: AccountState,
+    windows: BTreeMap<String, usage::WindowState>,
     pub gaps: BTreeSet<&'static str>,
     pub rotating: bool,
     #[serde(skip)]
@@ -264,7 +275,9 @@ impl Slot {
             return Some("missing_effort_list");
         };
         if rows.next().is_some()
+            || row["id"].as_str().is_some_and(|id| id != model)
             || row["hidden"] == true
+            || !(row["defaultServiceTier"].is_null() || row["defaultServiceTier"] == "default")
             || !row["supportedReasoningEfforts"]
                 .as_array()
                 .is_some_and(|items| {
@@ -368,11 +381,10 @@ pub fn capture(paths: &LocalPaths, key: &[u8; 32]) -> Result<(Snapshot, BTreeMap
             if s.shared.state != AssessmentState::Ready {
                 gaps.insert("account_or_window_unavailable");
             }
-            if !s
-                .windows
-                .iter()
-                .any(|w| matches!(w.duration_seconds,Some(d) if d==WEEK || d==30*86400))
-            {
+            let long = s.windows.iter().any(|w| {
+                w.duration_seconds == Some(WEEK) || w.duration_seconds == Some(30 * 86400)
+            });
+            if !long {
                 gaps.insert("missing_weekly_window");
             }
             if s.windows
@@ -395,6 +407,11 @@ pub fn capture(paths: &LocalPaths, key: &[u8; 32]) -> Result<(Snapshot, BTreeMap
             s.account_id.clone(),
             Slot {
                 state: s.account_state,
+                windows: s
+                    .windows
+                    .iter()
+                    .map(|w| (w.name.clone(), w.state))
+                    .collect(),
                 rotating,
                 gaps,
                 models,
