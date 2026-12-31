@@ -11,12 +11,17 @@ fn run() -> Result<(), &'static str> {
     let host = Host::local()?;
     let result = match args.as_slice() {
         [mode, path] if mode == "preview" || mode == "dispatch" => {
-            let assignment: Assignment = serde_json::from_reader(
-                File::open(path)
-                    .map_err(|_| "missing assignment")?
-                    .take(1024 * 1024),
-            )
-            .map_err(|_| "invalid assignment")?;
+            let mut input = Vec::new();
+            File::open(path)
+                .map_err(|_| "missing assignment")?
+                .take(1_048_577)
+                .read_to_end(&mut input)
+                .map_err(|_| "unreadable assignment")?;
+            if input.len() > 1_048_576 {
+                return Err("assignment too large");
+            }
+            let assignment: Assignment =
+                serde_json::from_slice(&input).map_err(|_| "invalid assignment")?;
             if mode == "preview" {
                 host.preview(assignment)?
             } else {
@@ -29,13 +34,17 @@ fn run() -> Result<(), &'static str> {
                 host.launch(assignment, &brief)?
             }
         }
+        [mode] if mode == "pause" => {
+            host.pause()?;
+            serde_json::json!({"status":"paused"})
+        }
         [mode, id] if mode == "inspect" => host.inspect(id)?,
         [mode, id, attempt] if mode == "reconcile-t3" => {
             host.reconcile_t3(id, attempt.parse().map_err(|_| "invalid attempt")?)?
         }
         _ => {
             return Err(
-                "usage: task-model-router preview ASSIGNMENT | dispatch ASSIGNMENT < brief | inspect ID | reconcile-t3 ID ATTEMPT",
+                "usage: task-model-router preview ASSIGNMENT | dispatch ASSIGNMENT < brief | inspect ID | reconcile-t3 ID ATTEMPT | pause",
             );
         }
     };

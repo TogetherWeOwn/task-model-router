@@ -7,6 +7,12 @@ fn staging(script: &str) -> (tempfile::TempDir, Host, Request, Destination, Offe
     fs::create_dir_all(&path).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(path.join("t3.enabled"), "mcp:project").unwrap();
+    let dir = tmp.path().join(".t3/userdata");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("settings.json"), "{}").unwrap();
+    rusqlite::Connection::open(dir.join("statev2.sqlite")).unwrap()
+        .execute_batch("CREATE TABLE projection_projects(project_id,default_model_selection_json,deleted_at,archived_at);
+        INSERT INTO projection_projects VALUES('mcp:project',NULL,NULL,NULL);").unwrap();
     let program = tmp.path().join(".local/bin/t3");
     fs::create_dir_all(program.parent().unwrap()).unwrap();
     fs::write(
@@ -174,4 +180,21 @@ fn github_holds_block_before_reserving() {
     fs::write(state.join("queue-hold.json"), r#"{"until":1}"#).unwrap();
     fs::write(state.join("passes-stopped"), "").unwrap();
     assert!(check().is_err());
+}
+
+#[test]
+fn an_override_added_after_admission_stops_the_process() {
+    let (_tmp, host, r, d, offer) = staging("exit 1");
+    let result = host.dispatch(&r, 1, &d, b"test", || {
+        let admission = host.store.admit(&r, 1, &[offer]).unwrap();
+        fs::write(
+            host.home.join(".t3/userdata/settings.json"),
+            r#"{"fallbackModelSelection":{"model":"alternate"}}"#,
+        )
+        .unwrap();
+        Ok(admission)
+    });
+    assert!(result.is_err());
+    assert!(!host.root.join("calls").exists());
+    assert!(host.store.unresolved().unwrap().is_empty());
 }

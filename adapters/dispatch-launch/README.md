@@ -1,0 +1,135 @@
+# Launch a new assignment
+
+The host operator runs `task-model-router` at the point where a new assignment
+would otherwise be sent to T3 or the public engineering queue. The command
+selects a pair, reserves capacity, checks the destination again and invokes
+the installed program. It accepts a task class and constraints from the caller.
+It does not classify the brief. Existing sessions stay with their original
+dispatcher. No background process changes T3 settings.
+
+## Install on one Linux host
+
+Use the independently reviewed merge and wait for its CI. Build from the
+repository root. Preserve the prior executable before each atomic update.
+
+```sh
+umask 077
+cargo build --release --locked --manifest-path adapters/dispatch-launch/Cargo.toml
+state="$HOME/.local/state/task-model-router"
+install -d -m 700 "$state" "$state/releases"
+version=$(git rev-parse HEAD)
+install -m 700 adapters/dispatch-launch/target/release/task-model-router "$state/releases/$version"
+"$state/releases/$version" preview assignment.json
+```
+
+All consumers share this private directory, the local clock and the same
+operator. Keep it on durable local storage. Do not mix direct admissions
+from other binaries into its `ledger` subdirectory.
+
+- Create `identity.key` once from 32 random bytes with mode 0600. Reuse it for
+  [harness usage](../harness-usage/README.md). Rotating the key changes every
+  account identifier and requires draining and reconciling outstanding work.
+- Put the verified [Artificial Analysis report](../artificial-analysis/README.md)
+  in `report.json`. Retain the report under its SHA-256 digest for later audits.
+- Publish the trusted [inventory](../route-plan/README.md#trusted-inventory)
+  as `t3.inventory.json` or `github.inventory.json`. Use a private file and
+  rename it into place after validation. Refresh external work, holds, roster,
+  model availability and all window observations before dispatch. Preserve
+  the time of each observation. Never renew a timestamp by copying old data.
+- The service account needs the installed T3 CLI and access to its local
+  projections, or the installed engineering-task command and queue controls.
+  Do not add a provider login to the router.
+- New launches require a file named `t3.enabled` containing the one approved
+  T3 project ID or `github.enabled` containing the one approved repository name.
+  Keep both absent through shadow verification. A separate `routing.hold`
+  blocks both. An operator can scope the first release to one consumer.
+
+## Run and inspect
+
+This example describes a fresh review with a model pin. Omit the pin for
+ordinary automatic selection. Every assignment needs a unique opaque ID.
+Keep prompts, personal details and account names out of metadata.
+
+```json
+{
+  "task": {
+    "request": {
+      "id": "review-42",
+      "consumer": "t3",
+      "task_class": "review",
+      "required_capabilities": ["tools"],
+      "pin": {"provider": "codex", "model": "gpt-6.2-sol"},
+      "ttl_seconds": 1800
+    },
+    "attempt": 1
+  },
+  "destination": {"consumer": "t3", "project": "mcp:project"}
+}
+```
+
+Use the reviewed executable for every command in one release.
+
+```sh
+router="$state/releases/$version"
+"$router" preview assignment.json
+"$router" dispatch assignment.json < private-brief
+"$router" inspect review-42
+"$router" reconcile-t3 review-42 1
+```
+
+Preview checks the current inputs. Admission also checks existing holds and
+overlapping work under the shared lock. Treat the committed target in the
+record as authoritative. The ranking lists the eligible pairs and blockers.
+Only a newly created reservation can start a process. A repeated request can
+return the original record. It cannot grant a second start.
+
+T3 launches go through the installed `t3 thread start` command, which retains
+the host's placement and project controls. The launcher passes the selected
+provider, model and effort and uses a new worktree from `origin/main`.
+The title and branch contain a stable digest of the assignment and attempt.
+Existing sessions, project overrides and configured fallback selections keep
+their existing controls and are outside this entry point. Global defaults
+remain untouched.
+
+GitHub accepts public patch work only. Supply `consumer` set to `github`
+in both locations. Set `repo` to an eligible TogetherWeOwn repository,
+`revision` to the full commit ID, `checks` to approved public acceptance
+commands and `public_approved` to true only for authorized public work.
+The brief and check output may become public. The queue retains its own
+eligibility, limits, and holds. The command uses `engineering-task submit`
+with explicit harness, model, effort and order ID. Only programs accepted by
+the queue can run there. An accepted order is still pending. Leave this
+consumer disabled without independent execution and terminal evidence.
+
+## Reconcile and roll back
+
+A valid acceptance receipt identifies the new T3 thread or GitHub order.
+A missing or invalid receipt after process creation means launch is uncertain.
+Keep its hold, even after expiry. Check the original assignment with
+`inspect` and the authoritative dispatcher. Preserve all receipts, claim
+files and ledger records. Never resubmit the same job under a new ID to
+recover from a timeout. Only a deferral or a proven no-start permits a new
+attempt, up to three total. A failed, cancelled or ambiguous turn requires
+operator reconciliation under the [store contract](../dispatch-state/README.md).
+
+The T3 reconciliation command checks the first run, reads independent
+[execution evidence](../launch-proof/README.md) and compares it with the
+reservation. Only a confirmed completed turn records a successful execution
+and measured tokens. This outcome describes execution. Quality and independent
+acceptance require separate evidence. Applied reasoning effort remains unknown
+when the runtime records only the requested option.
+
+For a mismatch, duplicate, overrun or uncertain release, pause routing.
+
+```sh
+"$router" pause
+"$router" inspect review-42
+```
+
+Pause persists a hold across restarts. A detected T3 selection mismatch also
+pauses routing. Switch the caller back to its previous entry point for new,
+unassigned work only. Continue to reconcile accepted and uncertain attempts.
+Keep the entire state directory and previous executable. Before any restart,
+check for unresolved work, a compatible journal, verified fresh sources and
+independent release approval. Preserve existing operator holds. Only the
+operator responsible for a hold can archive it to reopen admission.

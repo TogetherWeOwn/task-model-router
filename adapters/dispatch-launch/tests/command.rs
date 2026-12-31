@@ -130,6 +130,11 @@ printf '%s\n' '{"threadId":"mcp:thread","runId":"run:one"}'
         }
     };
     let dispatch = ["dispatch", "task"];
+    let mut oversize = assignment.to_string();
+    oversize.push_str(&" ".repeat(1_048_576));
+    oversize.push_str("false");
+    fs::write(home.join("oversize"), oversize).unwrap();
+    call(&["preview", "oversize"], false);
     assert_eq!(call(&["preview", "task"], true)["status"], "preview");
     call(&dispatch, false);
     fs::write(root.join("t3.enabled"), "mcp:project").unwrap();
@@ -146,7 +151,9 @@ printf '%s\n' '{"threadId":"mcp:thread","runId":"run:one"}'
     let args = fs::read_to_string(home.join("args")).unwrap();
     assert!(args.contains("--model\nkite\n--option\nreasoningEffort=xhigh\n"));
     assert_eq!(args.matches("--model\n").count(), 1);
-    fs::rename(root.join("t3.enabled"), root.join("t3.disabled")).unwrap();
+    assert_eq!(call(&["pause"], true)["status"], "paused");
+    assert_eq!(call(&["pause"], true)["status"], "paused");
+    assert!(root.join("t3.enabled").exists());
     call(&dispatch, false);
     let resolve = ["reconcile-t3", "review-42", "1"];
     call(&resolve, false);

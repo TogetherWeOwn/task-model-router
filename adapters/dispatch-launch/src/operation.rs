@@ -48,7 +48,7 @@ impl Host {
         self.home.join(".t3/userdata")
     }
 
-    fn guard_overrides(&self, project: &str) -> Result<()> {
+    pub(super) fn guard_overrides(&self, project: &str) -> Result<()> {
         let dir = self.t3_dir();
         let settings: Settings = read(dir.join("settings.json"))?;
         let project_override = settings
@@ -198,9 +198,16 @@ impl Host {
         let db = sqlite(path.clone())?;
         let first:String=db.query_row("SELECT CASE WHEN count(*)=1 THEN min(run_id) END FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND ordinal=1",[thread_id],|row|row.get(0)).map_err(|_|"first T3 run unavailable")?;
         if run_id.as_ref().is_some_and(|id| id != &first) {
+            self.pause_locked("run identity mismatch")?;
             return Err("mismatched T3 run");
         }
         let proof = launch_proof::t3(&path, thread_id, &first)?;
+        if proof.compare(instance(target.provider).0, &target.model, &target.effort)
+            == Verdict::Mismatch
+        {
+            self.pause_locked("model selection mismatch")?;
+            return Err("selection mismatch, routing paused");
+        }
         let event = observe(&receipt, target, &proof)?;
         self.store
             .reconcile(id, n, event)

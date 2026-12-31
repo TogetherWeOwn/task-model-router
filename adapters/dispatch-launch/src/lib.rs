@@ -300,7 +300,33 @@ impl Host {
         Ok(lock)
     }
 
+    fn pause_locked(&self, reason: &str) -> Result<()> {
+        let mut file = match File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(self.root.join("routing.hold"))
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+            Err(_) => return Err("unable to persist routing hold"),
+        };
+        writeln!(file, "{reason}")
+            .and_then(|_| file.sync_all())
+            .and_then(|_| File::open(&self.root)?.sync_all())
+            .map_err(|_| "unable to persist routing hold")
+    }
+
+    pub fn pause(&self) -> Result<()> {
+        let _lock = self.guard()?;
+        self.pause_locked("operator")
+    }
+
     fn check(&self, destination: &Destination) -> Result<()> {
+        match fs::symlink_metadata(self.root.join("routing.hold")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err("routing paused"),
+        }
         let (file, scope) = match destination {
             Destination::T3 { project } => ("t3.enabled", project),
             Destination::Github { repo, .. } => ("github.enabled", repo),
@@ -308,6 +334,9 @@ impl Host {
         let enabled = fs::read_to_string(self.root.join(file)).map_err(|_| "routing disabled")?;
         if enabled.trim() != scope || scope.is_empty() {
             return Err("outside approved scope");
+        }
+        if let Destination::T3 { project } = destination {
+            self.guard_overrides(project)?;
         }
         if matches!(destination, Destination::Github { .. }) {
             let state = self.home.join("ops/gh-codex-gateway/state");
