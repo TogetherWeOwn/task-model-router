@@ -1,0 +1,166 @@
+use serde_json::{Value, json};
+use std::io::Write;
+use std::process::{Command, Output, Stdio};
+
+const EXTRACT: &str = include_str!("../fixtures/extract.json");
+
+fn run(input: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_artificial-analysis-import"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn report(result: &Output) -> Value {
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    serde_json::from_slice(&result.stdout).unwrap()
+}
+
+#[test]
+fn exports_exact_values_provenance_and_coverage() {
+    let result = run(EXTRACT);
+    let output = report(&result);
+    assert_eq!(result.stdout, run(EXTRACT).stdout);
+    assert_eq!(
+        output["input"],
+        serde_json::from_str::<Value>(EXTRACT).unwrap()
+    );
+    assert_eq!(
+        output["input"]["sources"]["page"]["captured_at"].to_string(),
+        "1780000000.123456789"
+    );
+    let rows = output["records"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    let page = &rows[2];
+    let detail = &rows[1];
+    let agent = &rows[0];
+    assert_eq!(page["candidate"], json!({"model":"kite","effort":"xhigh"}));
+    assert_eq!(detail["candidate"], page["candidate"]);
+    assert_eq!(agent["candidate"]["effort"], "high");
+    assert_eq!(rows[3]["candidate"], Value::Null);
+    assert_eq!(page["pointer"], "/data/0");
+    assert_eq!(page["performance_bucket_date"], "2026-05-01");
+    assert_eq!(
+        page["numeric_fields_without_definition"],
+        json!(["/evaluations/experimental~1with~0punctuation/0/trial"])
+    );
+    assert_eq!(
+        detail["numeric_fields_without_definition"],
+        json!(["/providers/0/pricing/price_1m_input_tokens"])
+    );
+    let metrics = &page["metrics"];
+    assert_eq!(
+        metrics["/evaluations/gpqa_diamond"]["value"].to_string(),
+        "0.580000000000000000001"
+    );
+    assert_eq!(metrics["/evaluations/ifbench"]["state"], "null");
+    assert_eq!(metrics["/evaluations/ifbench"]["value"], Value::Null);
+    assert_eq!(metrics["/evaluations/scicode"]["state"], "absent");
+    assert_eq!(
+        metrics["/pricing/price_1m_input_tokens"],
+        json!({"value":0,"state":"measured","unit":"usd_per_million_tokens","direction":"lower","weight_group":"cost"})
+    );
+    assert_eq!(
+        metrics["/performance_v3/mean_output_tokens_per_second"]["direction"],
+        "higher"
+    );
+    assert_eq!(
+        metrics["/performance_v3/workloads/10k/mean_time_to_first_token_seconds"]["unit"],
+        "seconds"
+    );
+}
+
+#[test]
+fn rejects_ambiguous_mappings_and_malformed_evidence_without_output() {
+    let original: Value = serde_json::from_str(EXTRACT).unwrap();
+    for invalid in [
+        EXTRACT.replace("\"tier\": \"pro\"", "\"tier\": \"pro\", \"tier\": \"free\""),
+        EXTRACT.replace("\"gpqa_diamond\": 0.58}", "\"gpqa_diamond\": \"0.58\"}"),
+        EXTRACT.replace("\"is_router\": false", "\"is_router\": true"),
+        EXTRACT.replace(
+            "\"record_id\":\"benchmark-a\"",
+            "\"record_id\":\"wrong-id\"",
+        ),
+        EXTRACT.replace("\"id\": \"unmapped\"", "\"id\": \"benchmark-a\""),
+        format!("{EXTRACT}{{}}"),
+        {
+            let mut input = original.clone();
+            input["mappings"]
+                .as_array_mut()
+                .unwrap()
+                .push(original["mappings"][0].clone());
+            input.to_string()
+        },
+    ] {
+        let result = run(&invalid);
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        assert!(!result.stderr.is_empty());
+    }
+}
+
+#[test]
+fn imports_cache_timestamp_and_media_without_guessing_dates_or_efforts() {
+    let directory = std::env::temp_dir().join(format!("aa-import-test-{}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    for (name, body) in [
+        (
+            "mapping",
+            r#"{"extract_version":"test","mapping_version":"map","mappings":[{"kind":"model","record_id":"kite-id","candidate":{"model":"kite","effort":"max"}}]}"#,
+        ),
+        (
+            "aa",
+            r#"{"tier":"free","fetched":1780000000.123456789,"data":[{"id":"kite-id","slug":"kite","name":"Kite (Max)"}]}"#,
+        ),
+        ("aa-attempt", r#"{"at":1780111111.7}"#),
+        (
+            "aa-speech-to-text",
+            r#"{"data":[{"id":"stt","aa_wer_index":0.07}]}"#,
+        ),
+        (
+            "aa-speech-to-speech",
+            r#"{"data":[{"id":"sts","bba_score":0.85,"fdb_score":null,"tau_voice_score":0.61}]}"#,
+        ),
+        (
+            "aa-music-with-vocals",
+            r#"{"data":[{"id":"music","elo":1245,"ci_95":24}]}"#,
+        ),
+    ] {
+        std::fs::write(directory.join(format!("{name}.json")), body).unwrap();
+    }
+    let result = Command::new(env!("CARGO_BIN_EXE_artificial-analysis-import"))
+        .arg("--cache")
+        .arg(&directory)
+        .arg(directory.join("mapping.json"))
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&directory).unwrap();
+    let output = report(&result);
+    let sources = output["input"]["sources"].as_object().unwrap();
+    assert_eq!(sources.len(), 4);
+    assert_eq!(
+        sources["aa"]["captured_at"].to_string(),
+        "1780000000.123456789"
+    );
+    assert_eq!(sources["aa-speech-to-text"]["captured_at"], Value::Null);
+    let rows = output["records"].as_array().unwrap();
+    assert_eq!(rows[0]["candidate"]["effort"], "max");
+    assert_eq!(rows[1]["candidate"], Value::Null);
+    assert_eq!(rows[1]["metrics"]["/elo"]["unit"], "elo");
+    assert_eq!(rows[1]["metrics"]["/ci_95"]["direction"], "contextual");
+    assert_eq!(rows[2]["metrics"]["/fdb_score"]["state"], "null");
+    assert_eq!(rows[3]["metrics"]["/aa_wer_index"]["direction"], "lower");
+}
