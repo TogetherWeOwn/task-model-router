@@ -11,6 +11,7 @@ guard	missing	open	retry	deep	missing	Investigate duplicate downloads after retr
 guard	stale	open	retry	deep	stale	Investigate duplicate downloads after retry.
 guard	old-version	open	retry	deep	version	Investigate duplicate downloads after retry.
 guard	malformed	open	retry	deep	malformed	Investigate duplicate downloads after retry.
+guard	truncated	open	retry	deep	malformed	Investigate duplicate downloads after retry.
 guard	uncertain	open	retry	deep	uncertain	Investigate duplicate downloads after retry.
 guard	abstain	open	retry	deep	abstain	Investigate duplicate downloads after retry.
 guard	conflict	open	retry	deep	conflict	Investigate duplicate downloads after retry.
@@ -30,6 +31,7 @@ pin	100	sim-v1/question-v1/input-v1	3,95,2
 stale	89	sim-v1/question-v1/input-v1	3,95,2
 old-version	100	sim-v1/question-v1/input-v0	3,95,2
 malformed	100	sim-v1/question-v1/input-v1	3,95,20
+truncated	100
 uncertain	100	sim-v1/question-v1/input-v1	49,49,2
 abstain	100	sim-v1/question-v1/input-v1	3,2,95
 conflict	100	sim-v1/question-v1/input-v1	3,95,2

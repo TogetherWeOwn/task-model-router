@@ -164,18 +164,21 @@ fn advice(
     }
     let mut agreed = None;
     for row in rows(records) {
-        let fields: Vec<_> = row.split('\t').collect();
-        let [record_id, at, version, weights] = fields[..] else {
-            panic!("invalid prediction fixture row {row:?}");
+        let mut fields = row.split('\t');
+        if fields.next() != Some(id) {
+            continue;
+        }
+        let (Some(at), Some(version), Some(weights), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return Err("malformed");
         };
-        if record_id == id {
-            let class = prediction(snapshot.timestamp, at, version, weights)?;
-            if agreed
-                .replace(class)
-                .is_some_and(|earlier| earlier != class)
-            {
-                return Err("conflict");
-            }
+        let class = prediction(snapshot.timestamp, at, version, weights)?;
+        if agreed
+            .replace(class)
+            .is_some_and(|earlier| earlier != class)
+        {
+            return Err("conflict");
         }
     }
     agreed.ok_or("missing")
@@ -359,7 +362,7 @@ fn paired_classification_replay() {
             ..Totals::default()
         }
     );
-    assert_eq!((normal[2].regressions, normal[2].abstentions), (1, 8));
+    assert_eq!((normal[2].regressions, normal[2].abstentions), (1, 9));
     assert!(
         normal
             .iter()
