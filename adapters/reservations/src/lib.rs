@@ -93,7 +93,8 @@ enum Hold {
 // Retain finished IDs so delayed retries cannot start a second lease.
 type Assignments = BTreeMap<String, Option<Record>>;
 
-fn token(id: &str) -> bool {
+/// Check for a nonempty ASCII ledger token using letters, digits, or `_.-`.
+pub fn is_token(id: &str) -> bool {
     !id.is_empty()
         && id
             .bytes()
@@ -172,12 +173,12 @@ impl Ledger {
     {
         let buckets: Vec<_> = buckets.into_iter().collect();
         let mut ids = BTreeSet::new();
-        if !token(assignment)
+        if !is_token(assignment)
             || !(1..=MAX_LEASE_SECONDS).contains(&ttl_seconds)
             || buckets.is_empty()
             || buckets
                 .iter()
-                .any(|(id, _)| !token(id) || !ids.insert((*id).to_owned()))
+                .any(|(id, _)| !is_token(id) || !ids.insert((*id).to_owned()))
         {
             return Err(Error::InvalidInput);
         }
@@ -238,7 +239,7 @@ impl Ledger {
             &[ReservedCount],
         ) -> Result<Option<(Choice, Option<String>)>, Error>,
     ) -> Result<Option<(Choice, Reservation)>, Error> {
-        if !token(assignment)
+        if !is_token(assignment)
             || request.is_empty()
             || !(1..=MAX_LEASE_SECONDS).contains(&ttl_seconds)
         {
@@ -265,7 +266,7 @@ impl Ledger {
             let Some((choice, evidence)) = choose(now, &rows(&used))? else {
                 return Ok((None, false));
             };
-            if !token(&choice.bucket_id) || !token(&choice.candidate_id) {
+            if !is_token(&choice.bucket_id) || !is_token(&choice.candidate_id) {
                 return Err(Error::InvalidInput);
             }
             if used
@@ -298,7 +299,7 @@ impl Ledger {
     /// Look up a committed selection even after release or expiry.
     /// No quota checks or new reservations are performed.
     pub fn history(&self, assignment: &str, request: &str) -> Result<Option<History>, Error> {
-        if !token(assignment) || request.is_empty() {
+        if !is_token(assignment) || request.is_empty() {
             return Err(Error::InvalidInput);
         }
         self.transaction(|entries, _| {
@@ -330,7 +331,7 @@ impl Ledger {
 
     /// Return true if this call released a live lease. Call after work stops.
     pub fn release(&self, assignment: &str) -> Result<bool, Error> {
-        if !token(assignment) {
+        if !is_token(assignment) {
             return Err(Error::InvalidInput);
         }
         self.transaction(|entries, _| {
@@ -448,7 +449,10 @@ fn decode(data: &str) -> Result<Assignments, Error> {
     let mut entries = Assignments::new();
     for line in body.lines() {
         let mut fields = line.split(' ');
-        let id = fields.next().filter(|id| token(id)).ok_or(Error::Corrupt)?;
+        let id = fields
+            .next()
+            .filter(|id| is_token(id))
+            .ok_or(Error::Corrupt)?;
         let record = if let Some(deadline) = fields.next() {
             let live = deadline != "finished";
             let deadline = if live {
@@ -485,14 +489,20 @@ fn decode_hold(mut fields: std::str::Split<'_, char>) -> Result<Hold, Error> {
     if first != ":" {
         let mut ids = BTreeSet::new();
         for id in std::iter::once(first).chain(fields) {
-            if !token(id) || !ids.insert(id.to_owned()) {
+            if !is_token(id) || !ids.insert(id.to_owned()) {
                 return Err(Error::Corrupt);
             }
         }
         return Ok(Hold::Buckets(ids));
     }
-    let bucket_id = fields.next().filter(|s| token(s)).ok_or(Error::Corrupt)?;
-    let candidate_id = fields.next().filter(|s| token(s)).ok_or(Error::Corrupt)?;
+    let bucket_id = fields
+        .next()
+        .filter(|s| is_token(s))
+        .ok_or(Error::Corrupt)?;
+    let candidate_id = fields
+        .next()
+        .filter(|s| is_token(s))
+        .ok_or(Error::Corrupt)?;
     let ceiling = fields
         .next()
         .and_then(|s| s.parse().ok())

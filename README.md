@@ -112,8 +112,10 @@ Use whitespace-separated rows in the quota file. Prefix each row with
 - `window NAME OBSERVED RESET LIMIT USED RESERVED` reports one window.
   Extra windows also constrain admission. Exclude local leases from reserves.
 
-Use a unique v1 token of at most 255 bytes for `ID`. Use a lease of 1
-through 3600 seconds for `TTL`. For new work the ledger checks time under its lock. Future snapshots
+Use a unique v1 token of 1 through 255 bytes for `ID`. Use ASCII letters,
+digits, dots, underscores or hyphens. An invalid ID leaves the ledger
+directory untouched. Use a lease of 1 through 3600 seconds for `TTL`.
+For new work the ledger checks time under its lock. Future snapshots
 and snapshots older than `MAX_AGE` seconds fail. Evidence ages advance to
 that time. Invalid, stale, future or reset quota observations exclude their
 pool. The same age bound applies to each status and window. The adapter
