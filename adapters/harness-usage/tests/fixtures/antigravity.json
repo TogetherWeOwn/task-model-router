@@ -1,0 +1,13 @@
+{
+  "as_of": 1999990000000,
+  "updated_at": 1999990,
+  "blocked_until": null,
+  "blocked_until_3p": 2006000,
+  "models": {"known": {"synthetic-private-model": "Synthetic Private Display"}},
+  "windows": {
+    "five_hour": {"used": 0.4, "resets_at": 2017400},
+    "seven_day": {"used": 0.15, "resets_at": 2604680},
+    "five_hour_3p": {"used": 0.0, "resets_at": 0, "observed_at": 1999990},
+    "seven_day_3p": {"used": 0.8, "resets_at": 2200000, "observed_at": 1999990}
+  }
+}
