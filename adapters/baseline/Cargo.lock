@@ -5,3 +5,22 @@ version = 4
 [[package]]
 name = "baseline"
 version = "0.1.0"
+dependencies = [
+ "task-model-router",
+]
+
+[[package]]
+name = "capacity"
+version = "0.1.0"
+
+[[package]]
+name = "reservations"
+version = "0.1.0"
+
+[[package]]
+name = "task-model-router"
+version = "0.1.0"
+dependencies = [
+ "capacity",
+ "reservations",
+]

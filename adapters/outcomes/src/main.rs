@@ -33,7 +33,7 @@ fn record(root: &Path, assignment: &str, attempt: &str, input: &str, output: &st
     let output = fs::read_to_string(output)?;
     validate(&input, &output)?;
 
-    let (root, _lock) = lock_store(root)?;
+    let (root, _lock) = lock_store(root, true)?;
     let dir = root.join("assignments").join(assignment);
     if dir.try_exists()? {
         if fs::read_to_string(dir.join("snapshot.json"))? != input
@@ -145,8 +145,10 @@ fn export(assignments: &Path) -> Result<String> {
     Ok(rows)
 }
 
-fn lock_store(root: &Path) -> Result<(PathBuf, File)> {
-    fs::create_dir_all(root)?;
+fn lock_store(root: &Path, create: bool) -> Result<(PathBuf, File)> {
+    if create {
+        fs::create_dir_all(root)?;
+    }
     let root = fs::canonicalize(root)?;
     if root
         .to_str()
@@ -159,11 +161,20 @@ fn lock_store(root: &Path) -> Result<(PathBuf, File)> {
     let lock = File::options()
         .write(true)
         .truncate(false)
-        .create(true)
+        .create(create)
         .open(root.join(".lock"))?;
     lock.lock()?;
-    fs::create_dir_all(root.join("assignments"))?;
+    if create {
+        fs::create_dir_all(root.join("assignments"))?;
+    }
     Ok((root, lock))
+}
+
+fn lock_assignment(root: &Path, assignment: &str, attempt: &str) -> Result<(PathBuf, File)> {
+    let assignment = id(assignment)?;
+    id(attempt)?;
+    let (root, lock) = lock_store(root, false)?;
+    Ok((root.join("assignments").join(assignment), lock))
 }
 
 fn main() -> Result<()> {
@@ -175,27 +186,24 @@ fn main() -> Result<()> {
         return Err("expected record, finish, status or export followed by DIR".into());
     };
     let root = Path::new(root);
-    if command == "record" {
-        let [assignment, attempt, input, output] = rest else {
-            return Err("invalid outcomes command or arguments".into());
-        };
-        return record(root, id(assignment)?, id(attempt)?, input, output);
-    }
-
-    let (root, lock) = lock_store(root)?;
-    let assignments = root.join("assignments");
     match (command.as_str(), rest) {
+        ("record", [assignment, attempt, input, output]) => {
+            record(root, id(assignment)?, id(attempt)?, input, output)
+        }
         ("finish", [assignment, attempt, result]) => {
-            finish(&assignments.join(id(assignment)?), id(attempt)?, result)
+            let (dir, _lock) = lock_assignment(root, assignment, attempt)?;
+            finish(&dir, attempt, result)
         }
         ("status", [assignment, attempt]) => {
-            let value = status(&assignments.join(id(assignment)?), id(attempt)?)?;
+            let (dir, lock) = lock_assignment(root, assignment, attempt)?;
+            let value = status(&dir, attempt)?;
             drop(lock);
             writeln!(io::stdout(), "{value}")?;
             Ok(())
         }
         ("export", []) => {
-            let rows = export(&assignments)?;
+            let (root, lock) = lock_store(root, true)?;
+            let rows = export(&root.join("assignments"))?;
             drop(lock);
             io::stdout().write_all(rows.as_bytes())?;
             Ok(())

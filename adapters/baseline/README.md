@@ -1,9 +1,9 @@
 # Convert a sanitized Artificial Analysis record to v1 evidence
 
 Run from the repository root with stable Rust. The adapter reads one JSON
-object from stdin and writes one report to stdout. It has no dependencies,
-reads no clock, and makes no network requests. The example uses synthetic
-measurements and arbitrary scoring rules. It runs no evaluations.
+object from stdin and writes one report to stdout. It has no runtime
+dependencies, reads no clock, and makes no network requests. The example
+uses synthetic measurements and arbitrary scoring rules. It runs no evaluations.
 
 ```sh
 cargo run --locked --quiet --manifest-path adapters/baseline/Cargo.toml < adapters/baseline/synthetic.json

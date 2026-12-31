@@ -60,6 +60,9 @@ fn reserve(
     [directory, assignment, ttl, max_age, path]: &[String; 5],
     input: &str,
 ) -> Result<String, Failure> {
+    if assignment.len() > 255 {
+        return Err("assignment ID exceeds 255 bytes".into());
+    }
     let config = std::fs::read_to_string(path)?;
     let mut models = BTreeMap::new();
     let mut gemini = Pool::default();
