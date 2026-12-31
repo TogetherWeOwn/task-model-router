@@ -53,7 +53,7 @@ struct Inputs {
     plan: Input,
     usage: Snapshot,
     report: String,
-    gaps: Option<Value>,
+    installed: Option<(router_inventory::ProviderBinding, Value)>,
 }
 
 impl Host {
@@ -118,7 +118,7 @@ impl Host {
                 },
                 usage: capture.snapshot,
                 report: capture.report,
-                gaps: Some(capture.audit["gaps"].clone()),
+                installed: Some((capture.provider, capture.audit["gaps"].clone())),
             });
         }
         let inventory: Inventory =
@@ -132,7 +132,7 @@ impl Host {
             plan: Input { task, inventory },
             usage,
             report,
-            gaps: None,
+            installed: None,
         })
     }
 
@@ -154,7 +154,8 @@ impl Host {
     }
 
     fn verify_inputs(&self, inputs: &Inputs, target: &Target) -> Result<()> {
-        if inputs.gaps.is_some() {
+        if let Some((provider, _)) = &inputs.installed {
+            provider.check(&self.home)?;
             router_inventory::verify_launch(
                 &self.root.join("approved.json"),
                 &inputs.usage,
@@ -167,7 +168,9 @@ impl Host {
         {
             return Err("routing authority changed after reservation");
         }
-        if inputs.gaps.is_none() {
+        if let Some((provider, _)) = &inputs.installed {
+            provider.check(&self.home)?;
+        } else {
             let next = self.capture(inputs.usage.max_age_seconds)?;
             if next.capture_started_at_us < inputs.usage.captured_at_us
                 || !same_rotation(&inputs.usage, &next)
@@ -187,7 +190,7 @@ impl Host {
         let inputs = self.inputs(assignment.task, &assignment.destination)?;
         let plan = route_plan::preview(&inputs.plan, &inputs.usage, &inputs.report)
             .map_err(|_| "invalid routing inputs")?;
-        Ok(json!({"status":"preview","ranking":plan,"gaps":inputs.gaps}))
+        Ok(json!({"status":"preview","ranking":plan,"gaps":inputs.installed.map(|(_,g)|g)}))
     }
 
     pub fn launch(&self, assignment: Assignment, brief: &[u8]) -> Result<Value> {
@@ -224,7 +227,7 @@ impl Host {
                 self.observe_locked()?;
             }
             let inputs = self.inputs(task, &destination)?;
-            gaps = inputs.gaps.clone();
+            gaps = inputs.installed.as_ref().map(|(_, g)| g.clone());
             let (admission, explanation) = router
                 .admit(&inputs.plan, &inputs.usage, &inputs.report)
                 .map_err(|_| "inspect reservation before retry")?;

@@ -609,3 +609,40 @@ fn recheck_preserves_quota_authority_across_elapsed_time_and_account_changes() {
 }
 
 mod observations;
+
+#[test]
+fn does_not_use_catalog_after_provider_changes_during_lookup() {
+    for action in [
+        "p['enabled'] = False",
+        "p['driver'] = 'another'",
+        "p['config']['binaryPath'] = 'elsewhere'",
+        "p['config']['customModels'] = ['unverified']",
+        "p['config']['otherOption'] = 'changed'",
+        "(base/'.local/bin/harness-switch').write_text('different program')",
+    ] {
+        let h = Host::new();
+        let client = h.home.path().join("ops/bin/t3_official.py");
+        let mutate = format!(
+            r#"
+ from pathlib import Path
+ base = Path(__file__).parents[2]
+ file = base/'.t3/userdata/settings.json'
+ settings = json.loads(file.read_text())
+ p = settings['providerInstances']['codex-auto']
+ {action}
+ file.write_text(json.dumps(settings))
+ return json.loads"#
+        );
+        let script = fs::read_to_string(&client)
+            .unwrap()
+            .replace(" return json.loads", &mutate);
+        save(&client, script, 0o600);
+        assert!(
+            matches!(
+                h.sample(false).err(),
+                Some("unverified Codex provider" | "T3 provider changed during launch")
+            ),
+            "{action}"
+        );
+    }
+}

@@ -112,7 +112,24 @@ fn query<T: DeserializeOwned>(cmd: &mut Command) -> Result<T> {
     serde_json::from_slice(&out.stdout).map_err(|_| "invalid T3 response")
 }
 
-pub fn catalog(home: &Path) -> Result<Live> {
+/// Local identity retained only in memory. Never serialize provider settings
+/// into a decision, log or inventory export.
+#[derive(PartialEq)]
+pub struct ProviderBinding {
+    instance: Value,
+    wrapper: (u64, u64, i64, i64),
+}
+
+impl ProviderBinding {
+    pub fn check(&self, home: &Path) -> Result<()> {
+        if *self != binding(home)? {
+            return Err("T3 provider changed during launch");
+        }
+        Ok(())
+    }
+}
+
+fn binding(home: &Path) -> Result<ProviderBinding> {
     let settings: Value =
         serde_json::from_slice(&read(&home.join(".t3/userdata/settings.json"), false)?)
             .map_err(|_| "invalid T3 provider settings")?;
@@ -132,6 +149,23 @@ pub fn catalog(home: &Path) -> Result<Live> {
     {
         return Err("unverified Codex provider");
     }
+    let metadata = binary.metadata().map_err(|_| "missing wrapper")?;
+    if !metadata.is_file() {
+        return Err("invalid wrapper");
+    }
+    Ok(ProviderBinding {
+        instance: p.clone(),
+        wrapper: (
+            metadata.dev(),
+            metadata.ino(),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+        ),
+    })
+}
+
+pub fn catalog(home: &Path) -> Result<(Live, ProviderBinding)> {
+    let provider = binding(home)?;
     // Use the installed read-only T3 client. No login, re-probe, or provider request.
     const FETCH: &str = r#"
 import json, sys
@@ -139,11 +173,13 @@ sys.path.insert(0, sys.argv[1])
 import t3_official
 print(json.dumps(t3_official.call("orchestrator_capabilities", {"search": "gpt-6."})))
 "#;
-    query(
+    let catalog = query(
         Command::new("/usr/bin/python3")
             .args(["-I", "-B", "-c", FETCH])
             .arg(home.join("ops/bin")),
-    )
+    )?;
+    provider.check(home)?;
+    Ok((catalog, provider))
 }
 
 #[derive(Deserialize)]

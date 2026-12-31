@@ -4,6 +4,7 @@ mod local;
 #[cfg(test)]
 mod tests;
 
+pub use host::ProviderBinding;
 use host::{Capacity, now, read};
 use route_plan::{
     Input, Request, Task,
@@ -34,6 +35,7 @@ fn write(path: &Path, value: &Value) -> Result<()> {
 
 /// Private, single-capture inputs. Only the dispatcher can grant launch authority.
 pub struct Refresh {
+    pub provider: ProviderBinding,
     pub inventory: route_plan::Inventory,
     pub snapshot: route_plan::Snapshot,
     pub report: String,
@@ -87,7 +89,7 @@ fn capture(
     let ledger = root.join("ledger");
     let clear_before = host::clear(&ledger)?;
     let start = now()?;
-    let live = host::catalog(home)?;
+    let (live, provider) = host::catalog(home)?;
     let local = resources(home).and_then(|r| local::observe(home, r)).ok();
     let remote = host::remote(&paths.state_dir, start)?;
     let (snapshot, slots) = host::capture(paths, &key, &root)?;
@@ -196,6 +198,7 @@ fn capture(
     };
     let plan = route_plan::preview(&input, &snapshot, &report)
         .map_err(|_| "inventory validation failed")?;
+    provider.check(home)?;
     let end = now()?;
     if sampled < start || end < sampled || end - start > MAX_AGE {
         return Err("capture expired");
@@ -207,6 +210,7 @@ fn capture(
         "local":local, "active_remote_runs":remote, "preview":plan
     });
     Ok(Refresh {
+        provider,
         inventory: input.inventory,
         snapshot,
         report,
@@ -230,7 +234,7 @@ pub fn verify_launch(
     let paths = usage::LocalPaths::from_env().map_err(|_| "missing usage paths")?;
     let root = home.join(".local/state/task-model-router");
     // Lookup can wait behind a writer. Read local authority after it finishes.
-    let live = host::catalog(&home)?;
+    let (live, provider) = host::catalog(&home)?;
     let key: [u8; 32] = read(&root.join("identity.key"), true)?
         .try_into()
         .map_err(|_| "invalid key")?;
@@ -262,7 +266,7 @@ pub fn verify_launch(
     {
         return Err("launch capacity or pair changed");
     }
-    Ok(())
+    provider.check(&home)
 }
 
 fn validate_rotation(before: &route_plan::Snapshot, after: &route_plan::Snapshot) -> Result<()> {
