@@ -287,7 +287,7 @@ struct AccountUsage<'a> {
 }
 
 impl AccountUsage<'_> {
-    fn held_units(&self, window: &Window) -> Result<u64, Block> {
+    fn check_stop_freshness(&self, window: &Window) -> Result<(), Block> {
         if self
             .uncertain_stop
             .is_some_and(|at| window.observed_at <= at)
@@ -298,7 +298,10 @@ impl AccountUsage<'_> {
         {
             return Err(Block::Stale);
         }
+        Ok(())
+    }
 
+    fn held_units(&self, window: &Window) -> Result<u64, Block> {
         let mut held = 0_u64;
         for capacity in &self.active {
             if !capacity.applies(&window.name) {
@@ -427,6 +430,7 @@ impl Observations {
             return Err(Block::Unavailable);
         }
         for w in &c.windows {
+            usage.check_stop_freshness(w)?;
             let held = match w.usage {
                 WindowUsage::Metered { .. } => usage.held_units(w)?,
                 WindowUsage::Percent { .. } => 0,

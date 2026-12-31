@@ -407,7 +407,10 @@ fn mismatches_and_terminal_results_require_the_independent_run() {
         done.decision.as_ref().unwrap().observation,
         Some(final_event)
     );
-    assert_eq!(store.inspect("job").unwrap().unwrap().attempts, [done]);
+    assert_eq!(
+        store.inspect("job").unwrap().unwrap().attempts,
+        std::slice::from_ref(&done)
+    );
     assert!(matches!(
         store.reconcile("job", 1, stopped(actual, Outcome::Failure)),
         Err(Error::Conflict)
@@ -416,6 +419,11 @@ fn mismatches_and_terminal_results_require_the_independent_run() {
         store.admit(&request("job"), 2, &[]),
         Err(Error::Conflict)
     ));
+    let mut o = o;
+    let refreshed = next_sample_after(done.resolved_at.unwrap());
+    for window in &mut o.capacity.windows {
+        window.observed_at = refreshed;
+    }
     create(&store, "new", &[o]);
     assert!(matches!(
         store.reconcile("new", 1, start),
@@ -522,7 +530,7 @@ fn lost_receipt_and_expiry_still_require_reconciliation() {
             },
         )
         .unwrap();
-    create(&store, "d", &[o]);
+    blocked(&store, "d", &o, Block::Stale);
 }
 
 fn hold_ledger(dir: &TempDir) -> File {
@@ -628,6 +636,61 @@ fn metered_units_cannot_be_spent_again_from_a_pre_run_sample() {
 }
 
 #[test]
+fn percent_windows_need_a_later_sample_after_stop_and_restart() {
+    let (dir, store) = fixture();
+    let original = offer(Pool::Codex);
+    create(&store, "first", std::slice::from_ref(&original));
+    let event = Event::Stopped {
+        actual: Actual {
+            run_id: "run".into(),
+            provider: Some(Provider::Codex),
+            model: Some(original.target.model.clone()),
+            effort: None,
+        },
+        outcome: Outcome::Success,
+        usage: None,
+    };
+    let stopped = store.reconcile("first", 1, event.clone()).unwrap();
+    let stopped_at = stopped.resolved_at.unwrap();
+    let at = stopped_at.duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let store = Store::open(dir.path()).unwrap();
+    blocked(&store, "pre-stop", &original, Block::Stale);
+
+    let mut next = original.clone();
+    for window in &mut next.capacity.windows {
+        window.observed_at = at;
+    }
+    blocked(&store, "same-second", &next, Block::Stale);
+
+    let refresh = next_sample_after(stopped_at);
+    assert_eq!(store.reconcile("first", 1, event).unwrap(), stopped);
+    next.capacity.observed_at = refresh;
+    next.capacity.windows[0].observed_at = refresh;
+    blocked(&store, "partial-refresh", &next, Block::Stale);
+    next.capacity.windows[1].observed_at = refresh;
+
+    let retry = request("same-second");
+    let offers = [next];
+    assert!(matches!(
+        store.admit(&retry, 1, &offers),
+        Ok(Admission::Existing(_))
+    ));
+    assert!(matches!(
+        store.admit(&retry, 2, &offers),
+        Ok(Admission::Created(_))
+    ));
+    blocked(&store, "concurrent", &offers[0], Block::Full);
+    blocked(&store, "rollback", &original, Block::Rollback);
+}
+
+fn next_sample_after(stop: SystemTime) -> u64 {
+    let next = stop.duration_since(UNIX_EPOCH).unwrap().as_secs() + 1;
+    let time = UNIX_EPOCH + Duration::from_secs(next);
+    std::thread::sleep(time.duration_since(SystemTime::now()).unwrap_or_default());
+    next
+}
+
+#[test]
 fn excluded_pool_updates_and_restart_inventory() {
     let (dir, store) = fixture();
     let mut o = offer(Pool::Codex);
@@ -688,7 +751,8 @@ fn terminal_model_and_usage_leave_unobserved_effort_unknown() {
     assert_eq!(decision.mismatches, [Mismatch::Model]);
     assert_eq!(decision.observation, Some(event));
     assert_eq!(decision.offer.target.effort, "high");
-    create(&reopened, "after", &[offer(Pool::Codex)]);
+    assert!(reopened.unresolved().unwrap().is_empty());
+    blocked(&reopened, "after", &offer(Pool::Codex), Block::Stale);
 }
 
 #[test]
@@ -914,7 +978,7 @@ fn metered_family_windows_charge_only_applicable_holds() {
     create(&store, "two", &[b]);
 }
 
-fn stop_first(store: &Store, outcome: Outcome) {
+fn stop_first(store: &Store, outcome: Outcome) -> Attempt {
     store
         .reconcile(
             "first",
@@ -930,7 +994,7 @@ fn stop_first(store: &Store, outcome: Outcome) {
                 usage: None,
             },
         )
-        .unwrap();
+        .unwrap()
 }
 
 fn with_meter(mut o: Offer, name: &str, limit: u64, cost: u64) -> Offer {
@@ -994,17 +1058,16 @@ fn new_meter_needs_a_later_sample_after_a_rotation_stops() {
         )
         .unwrap()
         .resolved_at
-        .unwrap()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+        .unwrap();
     let store = Store::open(dir.path()).unwrap();
     blocked(&store, "second", &second, Block::Stale);
-    second.capacity.windows.last_mut().unwrap().observed_at = stopped;
+    let refreshed = next_sample_after(stopped);
+    for window in &mut second.capacity.windows {
+        window.observed_at = refreshed;
+    }
+    second.capacity.windows.last_mut().unwrap().observed_at = refreshed - 1;
     blocked(&store, "same-second", &second, Block::Stale);
-    let next = UNIX_EPOCH + Duration::from_secs(stopped + 1);
-    std::thread::sleep(next.duration_since(SystemTime::now()).unwrap_or_default());
-    second.capacity.windows.last_mut().unwrap().observed_at = now();
+    second.capacity.windows.last_mut().unwrap().observed_at = refreshed;
     create(&store, "after-refresh", &[second]);
 }
 
@@ -1040,9 +1103,9 @@ fn new_meter_applies_only_to_the_matching_family() {
     opus.capacity.windows.pop();
     opus.capacity.required_windows.pop();
     create(&store, "first", std::slice::from_ref(&opus));
-    let sonnet = with_meter(family(&base, "sonnet"), "other.seven_day_sonnet", 1, 1);
+    let mut sonnet = with_meter(family(&base, "sonnet"), "other.seven_day_sonnet", 1, 1);
     create(&store, "sibling", std::slice::from_ref(&sonnet));
-    let matching = with_meter(opus, "slot.seven_day_opus", 2, 1);
+    let mut matching = with_meter(opus, "slot.seven_day_opus", 2, 1);
     blocked(&store, "second", &matching, Block::Full);
     let actual = Actual {
         run_id: "run".into(),
@@ -1051,11 +1114,18 @@ fn new_meter_applies_only_to_the_matching_family() {
         effort: Some("low".into()),
     };
     store.reconcile("first", 1, Event::Started(actual)).unwrap();
-    stop_first(&store, Outcome::Cancelled);
-    blocked(&store, "third", &matching, Block::Stale);
+    let stopped = stop_first(&store, Outcome::Cancelled);
     store
         .reconcile("sibling", 1, Event::ConfirmedNoStart)
         .unwrap();
+    blocked(&store, "shared-stale", &sonnet, Block::Stale);
+    let refreshed = next_sample_after(stopped.resolved_at.unwrap());
+    for o in [&mut matching, &mut sonnet] {
+        for w in &mut o.capacity.windows[..2] {
+            w.observed_at = refreshed;
+        }
+    }
+    blocked(&store, "third", &matching, Block::Stale);
     create(&store, "sibling-again", &[sonnet]);
 }
 
@@ -1129,13 +1199,14 @@ fn mismatch_stop_requires_fresh_actual_family_after_reopen() {
     };
     store.reconcile("first", 1, Event::Started(actual)).unwrap();
     blocked(&store, "running", &sonnet, Block::ReconcileMismatch);
-    stop_first(&store, Outcome::Success);
+    let stopped = stop_first(&store, Outcome::Success);
     let store = Store::open(dir.path()).unwrap();
     blocked(&store, "stopped", &sonnet, Block::Stale);
 
-    let next = UNIX_EPOCH + Duration::from_secs(now() + 1);
-    std::thread::sleep(next.duration_since(SystemTime::now()).unwrap_or_default());
-    sonnet.capacity.windows.last_mut().unwrap().observed_at = now();
+    let refreshed = next_sample_after(stopped.resolved_at.unwrap());
+    for w in &mut sonnet.capacity.windows {
+        w.observed_at = refreshed;
+    }
     create(&store, "refreshed", &[sonnet]);
 }
 
@@ -1154,17 +1225,23 @@ fn provider_mismatch_keeps_planned_and_possible_actual_pools_stale() {
         outcome: Outcome::Failure,
         usage: None,
     };
-    store.reconcile("first", 1, stopped.clone()).unwrap();
+    let done = store.reconcile("first", 1, stopped.clone()).unwrap();
     let store = Store::open(dir.path()).unwrap();
     store.reconcile("first", 1, stopped).unwrap();
     blocked(&store, "planned", &planned, Block::Stale);
+    let refreshed = next_sample_after(done.resolved_at.unwrap());
     for (id, pool) in [
         ("gemini", Pool::AntigravityGemini),
         ("third-party", Pool::AntigravityThirdParty),
     ] {
-        let mut next = with_meter(offer(pool), "meter", 1, 1);
+        let mut next = offer(pool);
         next.capacity.source_id = "another".into();
         blocked(&store, id, &next, Block::Stale);
+        for w in &mut next.capacity.windows {
+            w.observed_at = refreshed;
+        }
+        let next = with_meter(next, "meter", 1, 1);
+        blocked(&store, &format!("{id}-meter"), &next, Block::Stale);
     }
     create(
         &store,
@@ -1186,11 +1263,18 @@ fn missing_launch_settings_cannot_narrow_the_stop_to_the_reservation() {
             effort: None,
         };
         store.reconcile("first", 1, Event::Started(actual)).unwrap();
-        stop_first(&store, Outcome::Cancelled);
+        let stopped = stop_first(&store, Outcome::Cancelled);
         let store = Store::open(dir.path()).unwrap();
-        let sibling = with_meter(family(&base, "sonnet"), "other.seven_day_sonnet", 1, 1);
+        let mut sibling = family(&base, "sonnet");
+        let refreshed = next_sample_after(stopped.resolved_at.unwrap());
+        for w in &mut sibling.capacity.windows[..2] {
+            w.observed_at = refreshed;
+        }
         blocked(&store, "sibling", &sibling, Block::Stale);
-        let other = with_meter(offer(Pool::Codex), "meter", 1, 1);
+        sibling.capacity.windows[2].observed_at = refreshed;
+        let sibling = with_meter(sibling, "other.seven_day_sonnet", 1, 1);
+        blocked(&store, "sibling-meter", &sibling, Block::Stale);
+        let other = offer(Pool::Codex);
         if provider.is_none() {
             blocked(&store, "other", &other, Block::Stale);
         } else {
@@ -1229,7 +1313,7 @@ fn sign_out_does_not_clear_a_meter_or_change_the_scope_of_an_active_launch() {
     let out = absent(at + 1);
     create(&store, "during", &[out]);
     let store = Store::open(dir.path()).unwrap();
-    let returned = with_meter(rotation(at + 2), &meter, 1, 1);
+    let mut returned = with_meter(rotation(at + 2), &meter, 1, 1);
     blocked(&store, "old-hold", &returned, Block::Full);
     store
         .reconcile("prior", 1, Event::ConfirmedNoStart)
@@ -1240,7 +1324,7 @@ fn sign_out_does_not_clear_a_meter_or_change_the_scope_of_an_active_launch() {
     store
         .reconcile("after", 1, Event::ConfirmedNoStart)
         .unwrap();
-    store
+    let stopped = store
         .reconcile(
             "during",
             1,
@@ -1256,7 +1340,13 @@ fn sign_out_does_not_clear_a_meter_or_change_the_scope_of_an_active_launch() {
             },
         )
         .unwrap();
-    create(&Store::open(dir.path()).unwrap(), "later", &[returned]);
+    let store = Store::open(dir.path()).unwrap();
+    blocked(&store, "pre-stop", &returned, Block::Stale);
+    let refreshed = next_sample_after(stopped.resolved_at.unwrap());
+    for w in &mut returned.capacity.windows[..2] {
+        w.observed_at = refreshed;
+    }
+    create(&store, "later", &[returned]);
 }
 
 #[test]

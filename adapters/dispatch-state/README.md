@@ -100,13 +100,14 @@ subtract each applicable unresolved assignment's original unit cost.
 If a meter appears after admission or replaces a percentage, an existing
 assignment can lack a cost for it. In that case, admission waits until
 the host reconciles the assignment. A confirmed no-start frees the hold.
-After a run stops, each applicable meter needs a sample from a later
-second, even if the host first reports the meter after the stop.
-This includes the reserved account and family. If the observed provider
-or model differs or is missing, the store also requires a later sample
-for every meter on the observed provider, across all accounts and pools.
-An unknown provider extends this requirement to all providers. The store
-derives these limits from recorded stops on every admission, including
+After the store reconciles a stopped run, each applicable window needs a
+sample from a later second. This applies to percentage and metered
+windows, including windows first reported after the stop. The reserved
+account and family determine which windows apply. If the observed
+provider or model differs or is missing, the store also requires later
+samples across all accounts and pools of the observed provider. An
+unknown provider extends this requirement to all providers. The store
+uses the recorded reconciliation time on every admission, including
 after a restart. An effort change alone keeps the original quota scope.
 Percentages do not predict the cost of the next assignment.
 
