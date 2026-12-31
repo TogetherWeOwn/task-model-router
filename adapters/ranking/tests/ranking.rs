@@ -442,6 +442,12 @@ fn rejects_malformed_json_pin_before_it_can_fall_back() {
     assert_eq!(selected(&rank(&pinned).unwrap()).0.key.effort, "high");
 
     snapshot["task"]["pin"] = serde_json::json!({"model":"sable","reasoning_effort":"high"});
+    assert!(serde_json::from_value::<RankingInput>(snapshot.clone()).is_err());
+    snapshot["task"].as_object_mut().unwrap().remove("pin");
+    snapshot["task"]["pins"] = serde_json::json!({"effort":"high"});
+    assert!(serde_json::from_value::<RankingInput>(snapshot.clone()).is_err());
+    snapshot["task"].as_object_mut().unwrap().remove("pins");
+    snapshot["pin"] = serde_json::json!({"effort":"high"});
     assert!(serde_json::from_value::<RankingInput>(snapshot).is_err());
 }
 

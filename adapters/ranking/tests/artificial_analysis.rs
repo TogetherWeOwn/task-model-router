@@ -29,7 +29,7 @@ fn report(records: Vec<Value>) -> Value {
 
 fn mapped(source: &str, effort: &str, metrics: Value) -> Value {
     json!({
-        "source": source, "record_id": "sample", "pointer": "/data/0",
+        "source": source, "record_id": format!("{source}-sample"), "pointer": "/data/0",
         "candidate": { "model": "sable", "effort": effort },
         "performance_bucket_date": null, "metrics": metrics
     })
@@ -213,6 +213,77 @@ fn ambiguous_agent_configurations_do_not_enter_unscoped_evidence() {
         Metric::QualityIndex {
             class: TaskClass::General
         }
+    );
+    let setup_a = baseline.coding_agent_measurements("sable", "high", "agent", "agent-sample");
+    let setup_b = baseline.coding_agent_measurements("sable", "high", "agent", "different-agent");
+    assert!(
+        setup_a
+            .iter()
+            .any(|m| m.metric == Metric::CodingAgentTaskSeconds)
+    );
+    assert!(
+        setup_a
+            .iter()
+            .all(|m| m.metric != Metric::CodingAgentCostUsd)
+    );
+    assert_eq!(setup_b.len(), 1);
+    assert_eq!(setup_b[0].metric, Metric::CodingAgentCostUsd);
+    assert!(
+        baseline
+            .coding_agent_measurements("sable", "low", "agent", "agent-sample")
+            .is_empty()
+    );
+    assert!(
+        baseline
+            .coding_agent_measurements("sable", "high", "models", "agent-sample")
+            .is_empty()
+    );
+}
+
+#[test]
+fn rejects_conflicting_pair_bindings_and_duplicate_source_records() {
+    let language = mapped("models", "low", json!({}));
+    let duplicate = report(vec![language.clone(), language.clone()]);
+    assert!(matches!(
+        Baseline::from_report(&duplicate.to_string()),
+        Err(ImportError::DuplicateRecord { .. })
+    ));
+
+    let mut conflicting = mapped("detail", "high", json!({}));
+    conflicting["record_id"] = language["record_id"].clone();
+    assert!(matches!(
+        Baseline::from_report(&report(vec![language, conflicting]).to_string()),
+        Err(ImportError::ConflictingMapping { .. })
+    ));
+}
+
+#[test]
+fn recaptures_and_undated_agent_records_require_explicit_scope() {
+    let agent = mapped(
+        "agent",
+        "high",
+        json!({
+            "/time_per_task_seconds": measure(9.0, "seconds", "lower")
+        }),
+    );
+    let mut second = agent.clone();
+    second["source"] = json!("agent-two");
+    let mut input = report(vec![agent, second]);
+    input["input"]["sources"]["agent-two"] = json!({
+        "endpoint": "coding_agents", "captured_at": null, "response": {}
+    });
+    let baseline = Baseline::from_report(&input.to_string()).unwrap();
+    assert!(baseline.measurements("sable", "high").is_empty());
+    assert_eq!(
+        baseline
+            .coding_agent_measurements("sable", "high", "agent", "agent-sample")
+            .len(),
+        1
+    );
+    assert!(
+        baseline
+            .coding_agent_measurements("sable", "high", "agent-two", "agent-sample")
+            .is_empty()
     );
 }
 

@@ -26,6 +26,7 @@ fn selected(
   must match exactly. A model-only pin can select any matching effort. An
   effort-only pin can select any matching model. Set both to pin the pair and
   add the provider to disambiguate a pair exposed by multiple providers.
+  The JSON reader rejects unknown fields in the snapshot, task, and pin.
 - Supply each pair once. Read executable IDs, capabilities, and per-pool pair
   availability from the dispatcher inventory. Set `effort_order` to the
   catalog's relative effort order, with smaller values for cheaper efforts.
@@ -52,7 +53,9 @@ Use these windows when the reservation policy has a trustworthy unit estimate.
 For measured percentage usage, use `Percent { used_bps }` with a known cycle
 duration and reset. One percent is 100 basis points. A fresh window below
 10,000 basis points can take new work within the separate concurrency limit.
-`free_units` is null for percentage windows. A `VerifiedIdle` cycle has a
+`free_units` is null for percentage windows. Exactly 10,000 basis points
+exhausts the window. A larger reading requires a replacement observation.
+A `VerifiedIdle` cycle has a
 fresh measured percentage and no active reset. It contributes no pace delta.
 Treat unknown, stale, or unverified windows as missing capacity.
 
@@ -118,6 +121,12 @@ Read a saved `artificial-analysis` importer report with
 version 1. Use `baseline.measurements(model, effort)` to populate a candidate's
 evidence after verifying that the mapping applies to the executable row,
 including its provider and agent setup.
+When several coding-agent records map to the same pair, the generic lookup
+returns the language evidence for the pair. For a known configuration, use
+`baseline.coding_agent_measurements(model, effort, source, record_id)` to read
+the exact coding-agent record verified for that launch. The report reader
+rejects duplicate metric and source keys, duplicate records within a source,
+and conflicting pair mappings for one vendor record within a benchmark scope.
 
 The adapter uses mapped language indices, Intelligence Index cost per task,
 and headline Performance v3. It uses the declared 3:1 blended token price

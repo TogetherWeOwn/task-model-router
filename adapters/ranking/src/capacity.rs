@@ -161,7 +161,10 @@ fn assess_window(
 }
 
 fn check_percent(name: &str, used_bps: u64, reset_at: Option<u64>) -> Result<(), Blocker> {
-    if used_bps >= FULL {
+    if used_bps > FULL {
+        return Err(unknown(CapacityIssue::InvalidWindow, Some(name), None));
+    }
+    if used_bps == FULL {
         return Err(Blocker {
             reason: Exclusion::WindowExhausted {
                 window: name.to_owned(),

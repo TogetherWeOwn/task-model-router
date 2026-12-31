@@ -47,7 +47,7 @@ pub enum TaskClass {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Pin {
     pub provider: Option<String>,
     pub model: Option<String>,
@@ -55,6 +55,7 @@ pub struct Pin {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Task {
     pub class: TaskClass,
     #[serde(default)]
@@ -64,6 +65,7 @@ pub struct Task {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct RankingInput {
     pub now: u64,
     pub max_capacity_age_seconds: u64,
@@ -338,7 +340,7 @@ where
             let mut entries = BTreeMap::new();
             while let Some((key, value)) = access.next_entry()? {
                 if entries.insert(key, value).is_some() {
-                    return Err(A::Error::custom("duplicate pool or window key"));
+                    return Err(A::Error::custom("duplicate object key"));
                 }
             }
             Ok(entries)
