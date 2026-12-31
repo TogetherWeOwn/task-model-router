@@ -142,3 +142,56 @@ fn absent_database_is_never_created() {
     assert!(launch_proof::github(&missing, "t", "r").is_err());
     assert!(!missing.exists());
 }
+
+#[test]
+fn github_retries_never_look_like_a_lone_registration() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db = Connection::open(tmp.path()).unwrap();
+    db.execute("CREATE TABLE attempts(id, job BLOB)", [])
+        .unwrap();
+    for (task, attempt) in [("t", "a"), ("elsewhere", "z"), ("t", "b")] {
+        let row = json!({"job_identity":attempt,"task":task,"model":"model","harness":"codex","reasoning_effort":"low","state":"pending"});
+        db.execute(
+            "INSERT INTO attempts VALUES (?,?)",
+            params![attempt, row.to_string().into_bytes()],
+        )
+        .unwrap();
+    }
+    assert!(run(&db, "github", "elsewhere", "z").is_some());
+    for id in ["a", "b"] {
+        assert!(run(&db, "github", "t", id).is_none())
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_operating_system_strings_do_not_reach_diagnostics() {
+    use std::os::unix::ffi::OsStrExt;
+    let marker = std::ffi::OsStr::from_bytes(b"private-value-\xff");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(marker);
+    let db = Connection::open(&path).unwrap();
+    t3(&db);
+    let binary = env!("CARGO_BIN_EXE_launch-proof");
+    let ok = Command::new(binary)
+        .arg("t3")
+        .arg(&path)
+        .args(["t", "r"])
+        .output()
+        .unwrap();
+    assert!(ok.status.success());
+    assert!(ok.stderr.is_empty());
+    for position in [0, 2, 3] {
+        let mut args = [
+            std::ffi::OsStr::new("t3"),
+            path.as_os_str(),
+            "t".as_ref(),
+            "r".as_ref(),
+        ];
+        args[position] = marker;
+        let output = Command::new(binary).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("private-value"));
+    }
+}
