@@ -1100,3 +1100,29 @@ fn new_meter_cannot_infer_units_from_an_expired_percentage_window() {
         .unwrap();
     create(&store, "resolved", &[o]);
 }
+
+#[test]
+fn mismatch_stop_requires_fresh_actual_family_after_reopen() {
+    let (dir, store) = fixture();
+    let base = offer(Pool::Claude);
+    let opus = family(&base, "opus");
+    let mut sonnet = with_meter(family(&base, "sonnet"), "extra.seven_day_sonnet", 1, 1);
+    store.observe(&sonnet.capacity).unwrap();
+    create(&store, "first", &[opus]);
+    let actual = Actual {
+        run_id: "run".into(),
+        provider: Some(Provider::Claude),
+        model: Some(sonnet.target.model.clone()),
+        effort: None,
+    };
+    store.reconcile("first", 1, Event::Started(actual)).unwrap();
+    blocked(&store, "running", &sonnet, Block::ReconcileMismatch);
+    stop_first(&store, Outcome::Success);
+    let store = Store::open(dir.path()).unwrap();
+    blocked(&store, "stopped", &sonnet, Block::Stale);
+
+    let next = UNIX_EPOCH + Duration::from_secs(now() + 1);
+    std::thread::sleep(next.duration_since(SystemTime::now()).unwrap_or_default());
+    sonnet.capacity.windows.last_mut().unwrap().observed_at = now();
+    create(&store, "refreshed", &[sonnet]);
+}
