@@ -527,8 +527,8 @@ third-party window hour {stamp} {reset} 1 0 0
     assert_eq!(active(&ledger, Gemini), 1);
     assert_eq!(active(&ledger, ThirdParty), 1);
 
-    let reserve = |length| {
-        let mut child = spawn("id-boundary", &"x".repeat(length));
+    let reserve = |destination: &str, id: &str| {
+        let mut child = spawn(destination, id);
         child
             .stdin
             .take()
@@ -537,11 +537,24 @@ third-party window hour {stamp} {reset} 1 0 0
             .unwrap();
         child.wait_with_output().unwrap()
     };
-    let rejected = reserve(256);
-    assert_eq!(rejected.status.code(), Some(1), "{rejected:?}");
-    assert!(rejected.stdout.is_empty());
-    assert!(!path.join("id-boundary").exists());
-    let accepted = reserve(255);
+    let committed = path.join("ledger").join("ledger");
+    let before = fs::read(&committed).unwrap();
+    for id in ["bad/id", "", "two words", "a\tb", "a\nb", "é", &"x".repeat(256)] {
+        for destination in ["id-boundary", "ledger"] {
+            let rejected = reserve(destination, id);
+            assert_eq!(rejected.status.code(), Some(1), "{id:?}: {rejected:?}");
+            assert!(rejected.stdout.is_empty(), "{id:?}");
+            assert!(!rejected.stderr.is_empty(), "{id:?}");
+            assert!(
+                !path.join("id-boundary").exists(),
+                "{id:?} created a ledger directory"
+            );
+            assert_eq!(fs::read(&committed).unwrap(), before, "{id:?}");
+            assert_eq!(fs::read_dir(path.join("ledger")).unwrap().count(), 1);
+        }
+    }
+
+    let accepted = reserve("id-boundary", &"x".repeat(255));
     assert!(accepted.status.success(), "{accepted:?}");
     assert!(String::from_utf8_lossy(&accepted.stdout).contains("\"status\":\"created\""));
     fs::remove_dir_all(path).unwrap();
