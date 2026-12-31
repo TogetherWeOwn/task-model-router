@@ -124,14 +124,28 @@ pub(crate) fn project(
         for &family in families {
             let id = scope(pool, family)?;
             let mut view = Projection::new(authority, &id, held, snapshot.max_age_seconds);
-            if roster_ok {
+            let captured = snapshot.capture_started_at_us / 1_000_000;
+            if now.saturating_sub(captured) > snapshot.max_age_seconds {
+                view.issue = Some(Issue::AccountUnavailable);
+            } else if roster_ok {
                 let mut required = authority.required_windows.clone();
                 if let Some(f) = family.filter(|f| authority.required_families.contains(f)) {
                     required.push(format!("seven_day_{}", f.name()));
                 }
                 let required: Vec<_> = required.iter().map(String::as_str).collect();
+                // harness-switch excludes signed-out slots from its Codex model pool.
+                // Keep them in the identity check above, including across sign-in.
+                let mut rotating = false;
                 for status in &accounts {
+                    if pool == Pool::Codex && status.account_state == usage::AccountState::SignedOut
+                    {
+                        continue;
+                    }
+                    rotating = true;
                     view.add_account(status, family.map(Family::model), &required, now)?;
+                }
+                if !rotating {
+                    view.issue = Some(Issue::AccountUnavailable);
                 }
             } else {
                 view.issue = Some(Issue::RosterChanged);

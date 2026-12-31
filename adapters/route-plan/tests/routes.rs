@@ -487,3 +487,44 @@ fn start_deadline_covers_status_window_age_and_reset() {
         assert!(route_plan::launch_before(&d) < d.expires_at);
     }
 }
+
+#[test]
+fn signed_out_slot_remains_in_the_roster_and_is_checked_again_on_return() {
+    let now = at();
+    let mut i = input(now);
+    let expired = CODEX.replace("0.36", "1.0");
+    let signed_out = expired.replace("\"as_of\"", "\"signed_out_at\":1780000050,\"as_of\"");
+    let mut sample = capture(now, &signed_out, CLAUDE);
+    assert!(preview(&i, &sample, REPORT).unwrap().deferral.is_none());
+    let returned = capture(now, &expired, CLAUDE);
+    assert_eq!(
+        preview(&i, &returned, REPORT).unwrap().deferral,
+        Some(Deferral::NoEligibleChoice)
+    );
+    for s in &mut sample.statuses {
+        if s.pool == harness_usage::Pool::Codex {
+            s.account_state = harness_usage::AccountState::SignedOut;
+        }
+    }
+    assert_eq!(
+        preview(&i, &sample, REPORT).unwrap().deferral,
+        Some(Deferral::NoEligibleChoice)
+    );
+    i.inventory.pools[0].accounts.pop();
+    assert!(
+        preview(&i, &sample, REPORT)
+            .unwrap()
+            .choices
+            .iter()
+            .any(|c| c.issue == Some(Issue::RosterChanged))
+    );
+}
+
+#[test]
+fn a_new_inventory_timestamp_cannot_refresh_an_old_roster_capture() {
+    let now = at();
+    let i = input(now);
+    let mut sample = capture(now, CODEX, CLAUDE);
+    sample.capture_started_at_us -= 301_000_000;
+    assert!(preview(&i, &sample, REPORT).unwrap().deferral.is_some());
+}
