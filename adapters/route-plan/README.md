@@ -130,7 +130,9 @@ provider and model must share one pool and family.
 `REPORT` is the importer's saved version 1 report, catalog 1.
 [report.json](fixtures/report.json) shows the subset read by the ranker.
 The join requires matching model, effort, mapping version, source, and record
-ID. The ranker handles missing and stale evidence. The SHA-256 digest of
+ID. An exact link can identify one coding-agent setup among several
+mapped to the same pair. Multiple competing setups contribute no agent
+measurements. The ranker handles missing and stale evidence. The SHA-256 digest of
 the exact report bytes identifies the evidence version. Keep the report
 private. The fixture identity key is 32 repetitions of byte 42 for synthetic
 slots only. The fixed fixture dates will go stale outside the tests.
@@ -204,7 +206,10 @@ journal compatibility before any upgrade. This adapter does no migration.
 Never mix direct store admissions or different binaries in the directory.
 
 Each projection includes every reported shared window and every reported
-window for its family on every account. Window names prefix the original
+window for its family on every rotating account. A fresh roster must still
+include signed-out Codex slots. The wrapper excludes those slots from
+model selection. A returning slot must qualify again. An entirely signed-out
+pool cannot launch. Window names prefix the original
 name with 32 hex characters of the opaque slot ID and a dot. Collisions
 fail. Unknown scopes, stale readings, missing requirements, unusable slots,
 or more than 16 applicable windows block the projection. Percentages affect

@@ -4,6 +4,14 @@ Choose a model and reasoning effort for each assignment using task requirements,
 See the [routing guide](docs/routing.md) for the release criteria and the
 [progress record](docs/progress.tsv) for verified milestones and remaining work.
 
+## Dispatch a new assignment
+
+Use the [launcher guide](adapters/dispatch-launch/README.md) to prepare a
+private installation. Review the [consumer map and release procedure](docs/operations.md)
+before enabling any caller. A checkout alone never starts a provider.
+The original selector and reservation examples below remain available for
+offline use. Keep their ledgers separate from the dispatch journal.
+
 ## Build and test
 
 Use Rust 1.89 or later with rustfmt and Clippy. The package has no external dependencies.

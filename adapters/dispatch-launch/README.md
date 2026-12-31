@@ -31,7 +31,14 @@ from other binaries into its `ledger` subdirectory.
   account identifier and requires draining and reconciling outstanding work.
 - Put the verified [Artificial Analysis report](../artificial-analysis/README.md)
   in `report.json`. Retain the report under its SHA-256 digest for later audits.
-- Publish the trusted [inventory](../route-plan/README.md#trusted-inventory)
+- For live T3 Codex inventory, supply the operator's private list of
+  [approved model and effort pairs](../router-inventory/README.md) as
+  `approved.json`. Set `t3.inventory.json` to `{"source":"installed"}`.
+  The launcher checks local room and reservations, the installed provider,
+  T3's live options, all rotating accounts, and each quota window. It
+  checks the rotation and supported target again after reserving. Missing
+  evidence blocks dispatch. Examine `gaps` in the preview.
+- Other callers must publish a trusted [inventory](../route-plan/README.md#trusted-inventory)
   as `t3.inventory.json` or `github.inventory.json`. Use a private file and
   rename it into place after validation. Refresh external work, holds, roster,
   model availability and all window observations before dispatch. Preserve
@@ -83,8 +90,8 @@ record as authoritative. The ranking lists the eligible pairs and blockers.
 Only a newly created reservation can start a process. A repeated request can
 return the original record. It cannot grant a second start.
 
-T3 launches go through the installed `t3 thread start` command, which retains
-the host's placement and project controls. The launcher passes the selected
+T3 launches go through the installed `t3 thread start` command.
+The installed inventory checks host resources directly. The launcher passes the selected
 provider, model and effort and uses a new worktree from `origin/main`.
 The title and branch contain a stable digest of the assignment and attempt.
 Existing sessions, project overrides and configured fallback selections keep
@@ -112,12 +119,22 @@ recover from a timeout. Only a deferral or a proven no-start permits a new
 attempt, up to three total. A failed, cancelled or ambiguous turn requires
 operator reconciliation under the [store contract](../dispatch-state/README.md).
 
-The T3 reconciliation command checks the first run, reads independent
+The durable claim binds the attempt to its destination and the digest of
+the trimmed brief. T3 reconciliation checks the project, worktree branch,
+creation time, first run and its exact user message. It can recover a lost
+acceptance reply from that unique match. A conflicting receipt or message
+pauses routing. The command then reads independent
 [execution evidence](../launch-proof/README.md) and compares it with the
 reservation. Only a confirmed completed turn records a successful execution
 and measured tokens. This outcome describes execution. Quality and independent
 acceptance require separate evidence. Applied reasoning effort remains unknown
 when the runtime records only the requested option.
+
+For GitHub, run `"$router" inspect-github ID ATTEMPT`. It checks the
+original order, dispatch round, and registered machine and run through
+[github-receipt](../github-receipt/README.md). Local order inspection
+cannot establish that the job finished or that no further rounds can start.
+Keep the hold until the queue owner can prove closure and actual execution.
 
 For a mismatch, duplicate, overrun or uncertain release, pause routing.
 
