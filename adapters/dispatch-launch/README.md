@@ -176,6 +176,14 @@ and measured tokens. This outcome describes execution. Quality and independent
 acceptance require separate evidence. Applied reasoning effort remains unknown
 when the runtime records only the requested option.
 
+After any reconciliation attempt, run `"$router" inspect review-42`
+with the original ID. Check `resolved_at` on the same attempt. A recovered
+`.verified` file confirms the identity even when `reconcile-t3` exits
+nonzero because the completion evidence is still missing. A reservation
+with a null `resolved_at` remains held. Wait for the missing evidence,
+then repeat reconciliation with the same ID and attempt. Never infer
+release from a receipt, a process exit or the passage of time.
+
 For GitHub, run `"$router" inspect-github ID ATTEMPT`. It checks the
 original order, dispatch round, and registered machine and run through
 [github-receipt](../github-receipt/README.md). Local order inspection
