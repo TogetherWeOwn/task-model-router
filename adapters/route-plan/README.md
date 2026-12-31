@@ -207,15 +207,25 @@ Never mix direct store admissions or different binaries in the directory.
 
 Each projection includes every reported shared window and every reported
 window for its family on every rotating account. A fresh roster must still
-include signed-out Codex slots. The wrapper excludes those slots from
-model selection. A returning slot must qualify again. An entirely signed-out
-pool cannot launch. Window names prefix the original
-name with 32 hex characters of the opaque slot ID and a dot. Collisions
-fail. Unknown scopes, stale readings, missing requirements, unusable slots,
-or more than 16 applicable windows block the projection. Percentages affect
+include signed-out Codex slots. Match the complete opaque IDs against the
+inventory. Window names prefix the original name with 32 hex characters
+of the slot ID and a dot. Prefix collisions block admission.
+
+Only an explicit normalized Codex sign-out with a fresh cache can exclude
+a slot from rotation. A missing slot or an entirely signed-out pool blocks
+admission. The store retains earlier readings, requirements and shared
+holds. Since the normalized snapshot omits the original sign-out time,
+admission requires every returning reading to be strictly newer than the
+last capture that saw the slot signed out. Preview cannot check that
+journal history. The caller must keep the roster valid through launch.
+
+Unknown scopes, stale readings, missing requirements, unusable rotating
+slots, or more than 16 combined windows and sign-outs block the projection.
+Percentages affect
 pace and exhaustion only. A verified idle cycle has no pace delta. For
 dispatch its deadline is the first second outside its freshness bound.
-Previously recorded windows cannot disappear. A roster or key change needs
+Previously recorded windows remain required whenever the slot rotates.
+A roster or key change needs
 a coordinated cutover with outstanding work reconciled and history preserved.
 
 The host must keep inventory, configuration, and cache identity consistent

@@ -419,7 +419,10 @@ pub fn preview(input: &Input, snapshot: &Snapshot, report: &str) -> Result<Expla
 pub fn launch_before(decision: &dispatch_state::Decision) -> SystemTime {
     let c = &decision.offer.capacity;
     let stale_at = |at: u64| at.saturating_add(c.max_age_seconds).saturating_add(1);
-    let cutoff = c.windows.iter().fold(stale_at(c.observed_at), |at, w| {
+    let oldest = c
+        .oldest_sign_out()
+        .map_or(c.observed_at, |at| at.min(c.observed_at));
+    let cutoff = c.windows.iter().fold(stale_at(oldest), |at, w| {
         at.min(w.reset_at).min(stale_at(w.observed_at))
     });
     UNIX_EPOCH
